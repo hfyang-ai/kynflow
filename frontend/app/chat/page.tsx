@@ -29,6 +29,7 @@ export default function ChatPage() {
   }, []);
 
   async function send() {
+    if (loading) return;
     setLoading(true);
     setResult("");
     try {

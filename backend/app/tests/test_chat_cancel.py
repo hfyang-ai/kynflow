@@ -18,7 +18,7 @@ from app.db.models import (
     Conversation,
     Repository,
 )
-from app.schemas.chat import ChatPlanExecuteRequest, ChatRequest
+from app.schemas.chat import ChatPlanExecuteRequest, ChatRequest, ChatStopRequest
 from app.services.chat_memory import MessageStore
 
 
@@ -256,3 +256,64 @@ async def test_plan_execute_sse_marks_workflow_cancelled(monkeypatch):
     assert workflows[0].status == "cancelled"
     runs = db.query(AgentRun).filter(AgentRun.status == "cancelled").all()
     assert len(runs) == 1
+
+
+# ---------------------------------------------------------------------------
+# _active_stops 按 run 隔离测试
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def clear_stream_registry():
+    chat_routes._active_stops.clear()
+    chat_routes._conversation_runs.clear()
+    yield
+    chat_routes._active_stops.clear()
+    chat_routes._conversation_runs.clear()
+
+
+def test_register_stream_isolates_concurrent_runs(clear_stream_registry):
+    conv_id = uuid.uuid4()
+    run_key_a, event_a = chat_routes._register_stream(conv_id)
+    run_key_b, event_b = chat_routes._register_stream(conv_id)
+
+    assert run_key_a != run_key_b
+    assert event_a is not event_b
+    assert chat_routes._conversation_runs[str(conv_id)] == {run_key_a, run_key_b}
+    assert event_a.is_set() is False
+    assert event_b.is_set() is False
+
+
+def test_unregister_stream_cleans_only_own_run(clear_stream_registry):
+    conv_id = uuid.uuid4()
+    run_key_a, _ = chat_routes._register_stream(conv_id)
+    run_key_b, _ = chat_routes._register_stream(conv_id)
+
+    chat_routes._unregister_stream(conv_id, run_key_a)
+
+    assert str(conv_id) in chat_routes._conversation_runs
+    assert chat_routes._conversation_runs[str(conv_id)] == {run_key_b}
+    assert run_key_a not in chat_routes._active_stops
+    assert run_key_b in chat_routes._active_stops
+
+    chat_routes._unregister_stream(conv_id, run_key_b)
+    assert str(conv_id) not in chat_routes._conversation_runs
+    assert not chat_routes._active_stops
+
+
+@pytest.mark.asyncio
+async def test_chat_stop_sets_all_active_runs(clear_stream_registry):
+    db = _db_session()
+    repo = _repo(db)
+    conversation = _conversation(db, repo)
+    db.commit()
+
+    _, event_a = chat_routes._register_stream(conversation.id)
+    _, event_b = chat_routes._register_stream(conversation.id)
+
+    payload = ChatStopRequest(repo_id=repo.id, conversation_id=conversation.id)
+    result = await chat_routes.chat_stop(payload, db)
+
+    assert event_a.is_set() is True
+    assert event_b.is_set() is True
+    assert result["status"] == "stop_requested"

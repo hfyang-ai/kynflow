@@ -54,9 +54,31 @@ from app.tools.workspace import _repo_checkout_path  # noqa: F401  (re-export fo
 
 router = APIRouter()
 
-# 进行中的流式生成，按 conversation_id 记录一个取消信号。stop 端点会 set 它，
-# 让生成器在下一个检查点主动终止（不依赖 HTTP 断连传播，反代缓冲下也有效）。
+# 进行中的流式生成。每个流一个独立 run_key（避免同一会话并发流互相覆盖取消信号），
+# _active_stops[run_key] = stop_event；_conversation_runs[conversation_id] = {run_key, ...}
+# 作为反向索引，供 stop 端点定位该会话下所有活跃流。stop 端点 set event 后，生成器在
+# 下一个检查点主动终止（不依赖 HTTP 断连传播，反代缓冲下也有效）。
 _active_stops: dict[str, asyncio.Event] = {}
+_conversation_runs: dict[str, set[str]] = {}
+
+
+def _register_stream(conversation_id: uuid.UUID | str) -> tuple[str, asyncio.Event]:
+    """为一次流式生成注册独立的取消信号，返回 (run_key, stop_event)。"""
+    run_key = uuid.uuid4().hex
+    stop_event = asyncio.Event()
+    _active_stops[run_key] = stop_event
+    _conversation_runs.setdefault(str(conversation_id), set()).add(run_key)
+    return run_key, stop_event
+
+
+def _unregister_stream(conversation_id: uuid.UUID | str, run_key: str) -> None:
+    """清理一次流式生成的注册项，保持反向索引一致。"""
+    _active_stops.pop(run_key, None)
+    runs = _conversation_runs.get(str(conversation_id))
+    if runs is not None:
+        runs.discard(run_key)
+        if not runs:
+            _conversation_runs.pop(str(conversation_id), None)
 
 
 class ClientDisconnected(Exception):
@@ -495,8 +517,7 @@ async def _conversation_plan_execute_sse(
     workflow_tool_id = (
         f"confirmed_{payload.workflow_spec.get('workflow_id') or uuid.uuid4().hex[:8]}"
     )
-    stop_event = asyncio.Event()
-    _active_stops[str(conversation.id)] = stop_event
+    run_key, stop_event = _register_stream(conversation.id)
     workflow_run_id: uuid.UUID | None = None
 
     def _finalize_cancel() -> None:
@@ -657,7 +678,7 @@ async def _conversation_plan_execute_sse(
             }
         )
     finally:
-        _active_stops.pop(str(conversation.id), None)
+        _unregister_stream(conversation.id, run_key)
 
 
 async def _conversation_response(payload: ChatRequest, db: Session) -> dict[str, Any]:
@@ -773,8 +794,7 @@ async def _conversation_sse(payload: ChatRequest, db: Session, request: Request)
         "progressive_compaction": compaction_stats,
     }
     context["tools"] = _build_conversation_tools(repo, conversation, db)
-    stop_event = asyncio.Event()
-    _active_stops[str(conversation.id)] = stop_event
+    run_key, stop_event = _register_stream(conversation.id)
     try:
         async for event in ChatAgent().run_stream(
             {"message": payload.message}, context
@@ -900,7 +920,7 @@ async def _conversation_sse(payload: ChatRequest, db: Session, request: Request)
         db.commit()
         yield encode_sse(failed_event)
     finally:
-        _active_stops.pop(str(conversation.id), None)
+        _unregister_stream(conversation.id, run_key)
 
 
 @router.post("/plan")
@@ -943,11 +963,13 @@ async def chat_stop(
 ) -> dict[str, Any]:
     repo = _repo_or_404(db, payload.repo_id)
     conversation = ensure_conversation(db, repo.id, payload.conversation_id)
-    stop_event = _active_stops.get(str(conversation.id))
-    if stop_event is not None:
-        stop_event.set()
+    run_keys = list(_conversation_runs.get(str(conversation.id), ()))
+    for run_key in run_keys:
+        stop_event = _active_stops.get(run_key)
+        if stop_event is not None:
+            stop_event.set()
     return {
-        "status": "stop_requested" if stop_event else "no_active_stream",
+        "status": "stop_requested" if run_keys else "no_active_stream",
         "conversation_id": str(conversation.id),
     }
 
