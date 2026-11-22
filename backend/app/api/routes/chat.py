@@ -20,6 +20,7 @@ from app.db.models import (
 from app.db.session import get_db
 from app.schemas.chat import (
     ChatHistoryMessage,
+    ChatInterjectRequest,
     ChatPlanExecuteRequest,
     ChatRequest,
     ChatResponse,
@@ -28,6 +29,7 @@ from app.schemas.chat import (
     PromptRecommendationResponse,
 )
 from app.schemas.workflow import WorkflowSpec
+from app.services import interject
 from app.services.agents.chat_agent import ChatAgent, encode_sse
 from app.services.agents.planner_agent import PlannerAgent
 from app.services.agents.recommendation_agent import RecommendationAgent
@@ -62,18 +64,25 @@ _active_stops: dict[str, asyncio.Event] = {}
 _conversation_runs: dict[str, set[str]] = {}
 
 
-def _register_stream(conversation_id: uuid.UUID | str) -> tuple[str, asyncio.Event]:
-    """为一次流式生成注册独立的取消信号，返回 (run_key, stop_event)。"""
+def _register_stream(
+    conversation_id: uuid.UUID | str, goal: str = ""
+) -> tuple[str, asyncio.Event]:
+    """为一次流式生成注册独立的取消信号，返回 (run_key, stop_event)。
+
+    goal 记录本次任务目标，供插话分类器判断插话与当前任务的关系。
+    """
     run_key = uuid.uuid4().hex
     stop_event = asyncio.Event()
     _active_stops[run_key] = stop_event
     _conversation_runs.setdefault(str(conversation_id), set()).add(run_key)
+    interject.attach_run(run_key, goal)
     return run_key, stop_event
 
 
 def _unregister_stream(conversation_id: uuid.UUID | str, run_key: str) -> None:
     """清理一次流式生成的注册项，保持反向索引一致。"""
     _active_stops.pop(run_key, None)
+    interject.detach_run(run_key)
     runs = _conversation_runs.get(str(conversation_id))
     if runs is not None:
         runs.discard(run_key)
@@ -517,7 +526,8 @@ async def _conversation_plan_execute_sse(
     workflow_tool_id = (
         f"confirmed_{payload.workflow_spec.get('workflow_id') or uuid.uuid4().hex[:8]}"
     )
-    run_key, stop_event = _register_stream(conversation.id)
+    run_key, stop_event = _register_stream(conversation.id, payload.message)
+    context["run_key"] = run_key
     workflow_run_id: uuid.UUID | None = None
 
     def _finalize_cancel() -> None:
@@ -794,7 +804,8 @@ async def _conversation_sse(payload: ChatRequest, db: Session, request: Request)
         "progressive_compaction": compaction_stats,
     }
     context["tools"] = _build_conversation_tools(repo, conversation, db)
-    run_key, stop_event = _register_stream(conversation.id)
+    run_key, stop_event = _register_stream(conversation.id, payload.message)
+    context["run_key"] = run_key
     try:
         async for event in ChatAgent().run_stream(
             {"message": payload.message}, context
@@ -972,6 +983,47 @@ async def chat_stop(
         "status": "stop_requested" if run_keys else "no_active_stream",
         "conversation_id": str(conversation.id),
     }
+
+
+@router.post("/interject")
+async def chat_interject(
+    payload: ChatInterjectRequest, db: Session = Depends(get_db)
+) -> dict[str, Any]:
+    """执行中的插话：分类后分流为 cancel / queue / redirect。
+
+    - cancel：停止当前任务（复用 stop 机制）。
+    - redirect：把插话推入活跃 run 的注入槽，下一个模型决策回合软注入。
+    - queue：与当前任务无关的新任务，返回 queued，由前端排队再发起。
+    """
+    repo = _repo_or_404(db, payload.repo_id)
+    conversation = ensure_conversation(db, repo.id, payload.conversation_id)
+    conv_id = str(conversation.id)
+    run_keys = list(_conversation_runs.get(conv_id, ()))
+
+    # 取当前活跃 run 的任务目标，供分类器判断插话与当前任务的关系。
+    goals = interject.active_goals()
+    goal = next((goals[rk] for rk in run_keys if goals.get(rk)), "")
+
+    kind = await interject.classify_interjection(payload.message, goal)
+
+    if kind == "cancel":
+        for run_key in run_keys:
+            stop_event = _active_stops.get(run_key)
+            if stop_event is not None:
+                stop_event.set()
+        return {
+            "status": "cancelled" if run_keys else "no_active_stream",
+            "kind": kind,
+            "conversation_id": conv_id,
+        }
+
+    if kind == "redirect" and run_keys:
+        for run_key in run_keys:
+            interject.push_redirect(run_key, payload.message)
+        return {"status": "redirected", "kind": kind, "conversation_id": conv_id}
+
+    # redirect 但没有活跃 run，或分类为 queue：都降级为排队。
+    return {"status": "queued", "kind": "queue", "conversation_id": conv_id}
 
 
 @router.post("/recommendations", response_model=PromptRecommendationResponse)

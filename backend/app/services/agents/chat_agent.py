@@ -15,6 +15,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import settings
+from app.services import interject
 from app.services.agents.base import BaseAgent
 from app.services.context_compression import (
     calculate_context_pressure,
@@ -561,6 +562,7 @@ class ChatAgent(BaseAgent):
             SystemMessage(content=system_prompt),
             HumanMessage(content=user_prompt),
         ]
+        self._inject_redirects(next_state, messages)
         estimated_prompt_tokens = self._record_prompt_diagnostics(
             next_state,
             phase="model_decision",
@@ -593,6 +595,7 @@ class ChatAgent(BaseAgent):
                 SystemMessage(content=system_prompt),
                 HumanMessage(content=user_prompt),
             ]
+            self._inject_redirects(next_state, messages)
             estimated_prompt_tokens = self._record_prompt_diagnostics(
                 next_state,
                 phase="model_decision_reactive_retry",
@@ -688,6 +691,29 @@ class ChatAgent(BaseAgent):
                 return self._graph_state_update(next_state, stream_events)
             next_state["pending_tool_calls"] = tool_calls
         return self._graph_state_update(next_state, stream_events)
+
+    def _inject_redirects(
+        self, state: ConversationState, messages: list[BaseMessage]
+    ) -> None:
+        """把用户在执行中追加的要求（redirect）软注入到本轮模型决策消息。
+
+        不中断流、不回滚已输出内容，只让模型在下一个决策回合看到新方向。
+        """
+        run_key = str((state.get("context") or {}).get("run_key") or "")
+        if not run_key:
+            return
+        redirects = interject.drain_redirects(run_key)
+        if not redirects:
+            return
+        messages.append(
+            HumanMessage(
+                content=(
+                    "【用户追加要求】执行过程中用户补充了以下要求，"
+                    "请据此调整后续步骤，不要重述已经完成的部分：\n"
+                    + "\n".join(f"- {item}" for item in redirects)
+                )
+            )
+        )
 
     async def _graph_tool_action(self, state: ConversationState) -> dict[str, Any]:
         next_state: ConversationState = dict(state)
@@ -1487,6 +1513,8 @@ class ChatAgent(BaseAgent):
             "除非存在单独的已确认写入工具，否则只返回草稿。"
             "对于合并就绪度、当前阻塞、优先级规划，或需要 Issue + PR + CI + RAG 综合判断的跨领域工程决策，"
             "优先使用 workflow.run_engineering_review 工具。"
+            "如果在消息末尾看到「【用户追加要求】」，说明用户在执行过程中补充了新方向，"
+            "必须优先据此调整后续步骤，不要忽略、不要重述已经完成的部分。"
         )
 
     def _tool_calling_user_prompt(

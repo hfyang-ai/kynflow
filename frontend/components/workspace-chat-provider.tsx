@@ -87,6 +87,7 @@ type WorkspaceChatContextValue = {
   createWorkflowPlan: (text: string) => Promise<void>;
   executeWorkflowPlan: (messageId: string) => Promise<void>;
   stopAgentResponse: () => void;
+  interject: (text: string) => Promise<void>;
   // 依赖注入
   registerDeps: (deps: WorkspaceChatDeps) => void;
 };
@@ -138,6 +139,8 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
   const streamTargetRef = useRef<{ repoId: string; conversationId: string } | null>(null);
   const skipHistoryLoadRef = useRef(false);
   const depsRef = useRef<WorkspaceChatDeps>({ teamMembers: [], memoryNotes: [] });
+  // 执行中插话排队：分类为 queue 的插话先存这里，当前任务结束后依次自动发起。
+  const pendingInterjectionsRef = useRef<string[]>([]);
 
   const selectedRepo = repos.find((repo) => repo.id === selectedRepoId) ?? repos[0];
   const selectedRepoConversations = selectedRepo ? (conversationMap[selectedRepo.id] ?? []) : [];
@@ -295,6 +298,38 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
         conversation_id: target.conversationId,
       }).catch(() => {});
     }
+  }
+
+  async function interject(text: string) {
+    const trimmed = text.trim();
+    if (!selectedRepo || !trimmed) return;
+    const target = streamTargetRef.current;
+    // 没有活跃流：退化为一轮普通发送。
+    if (!target) {
+      void askAgent(trimmed);
+      return;
+    }
+    let kind = "queue";
+    try {
+      const res = await apiPost<{ kind?: string }>("/api/chat/interject", {
+        repo_id: target.repoId,
+        conversation_id: target.conversationId,
+        message: trimmed,
+      });
+      kind = res.kind ?? "queue";
+    } catch {
+      kind = "queue";
+    }
+    if (kind === "cancel") {
+      stopAgentResponse();
+      return;
+    }
+    if (kind === "redirect") {
+      // 无感知：后端已推入注入槽，模型在下一决策回合调整方向。
+      return;
+    }
+    // queue：本地排队，当前任务结束后依次自动发起。
+    pendingInterjectionsRef.current.push(trimmed);
   }
 
   function markAssistantStopped(assistantId: string) {
@@ -496,6 +531,13 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
         streamTargetRef.current = null;
       }
       setLoading(false);
+      // 执行中插话排队：当前任务结束后，依次自动发起排队的插话。
+      const nextInterjection = pendingInterjectionsRef.current.shift();
+      if (nextInterjection) {
+        setTimeout(() => {
+          void askAgent(nextInterjection);
+        }, 0);
+      }
     }
   }
 
@@ -692,6 +734,13 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
         streamTargetRef.current = null;
       }
       setLoading(false);
+      // 执行中插话排队：当前任务结束后，依次自动发起排队的插话。
+      const nextInterjection = pendingInterjectionsRef.current.shift();
+      if (nextInterjection) {
+        setTimeout(() => {
+          void askAgent(nextInterjection);
+        }, 0);
+      }
     }
   }
 
@@ -823,6 +872,7 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
     createWorkflowPlan,
     executeWorkflowPlan,
     stopAgentResponse,
+    interject,
     registerDeps,
   };
 

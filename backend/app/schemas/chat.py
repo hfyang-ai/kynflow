@@ -19,6 +19,12 @@ class ChatStopRequest(BaseModel):
     conversation_id: UUID | None = None
 
 
+class ChatInterjectRequest(BaseModel):
+    repo_id: UUID
+    conversation_id: UUID | None = None
+    message: str
+
+
 class ToolCallTrace(BaseModel):
     tool_name: str
     arguments: dict

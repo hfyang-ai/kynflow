@@ -134,6 +134,7 @@ export default function DashboardPage() {
     createWorkflowPlan,
     executeWorkflowPlan,
     stopAgentResponse,
+    interject,
     registerDeps,
   } = chat;
   const [issues, setIssues] = useState<Issue[]>([]);
@@ -198,8 +199,13 @@ export default function DashboardPage() {
   const [planMode, setPlanMode] = useState(false);
   const handleSend = () => {
     const text = message.trim();
-    if (!text || !selectedRepo || loading) return;
+    if (!text || !selectedRepo) return;
     setMessage("");
+    // 执行中发送 = 插话：由后端语义分类决定 cancel（停）/ queue（排队）/ redirect（调整方向）。
+    if (loading) {
+      void interject(text);
+      return;
+    }
     if (planMode) void createWorkflowPlan(text);
     else void askAgent(text);
   };
