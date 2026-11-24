@@ -8,6 +8,8 @@ import { apiDelete, apiGet, apiPost } from "@/lib/api";
 import { API_BASE_URL } from "@/lib/api";
 import type { Repository } from "@/lib/types";
 
+import { DirectoryPicker } from "@/app/home/components/add-project";
+
 type RepoConnectResult = {
   repo_id: string;
   full_name: string;
@@ -49,8 +51,16 @@ const providers = [
     label: "自定义 GitHub-compatible API",
     hint: "适合 GitHub Enterprise、Gitea 或兼容 GitHub REST 的网关。",
   },
-  { value: "gitlab", label: "GitLab", hint: "界面已预留，真实同步需要单独适配 GitLab API。" },
-  { value: "gitee", label: "Gitee", hint: "界面已预留，真实同步需要单独适配 Gitee API。" },
+  {
+    value: "gitlab",
+    label: "GitLab",
+    hint: "支持 gitlab.com 与自建实例，使用 PRIVATE-TOKEN 认证。",
+  },
+  {
+    value: "gitee",
+    label: "Gitee",
+    hint: "码云，使用私人令牌认证；暂不支持 Gitee Go 流水线同步。",
+  },
 ];
 
 export default function ReposPage() {
@@ -66,9 +76,19 @@ export default function ReposPage() {
   const [token, setToken] = useState("");
   const [result, setResult] = useState<string>("");
   const [loading, setLoading] = useState(false);
+  const [isDirPickerOpen, setDirPickerOpen] = useState(false);
+  const [isWindows, setIsWindows] = useState(false);
 
   const selectedProvider = providers.find((item) => item.value === provider) ?? providers[0];
-  const supportsRealConnect = provider === "github" || provider === "github_compatible";
+  const supportsRealConnect =
+    provider === "github" ||
+    provider === "github_compatible" ||
+    provider === "gitlab" ||
+    provider === "gitee";
+
+  const cloneParentPlaceholder = isWindows
+    ? "例如 D:\\code\\repos，留空则使用默认缓存目录"
+    : "例如 ~/code/repos，留空则使用默认缓存目录";
 
   async function refreshRepos(nextSelectedId?: string) {
     const items = await apiGet<Repository[]>("/api/repos");
@@ -78,6 +98,10 @@ export default function ReposPage() {
 
   useEffect(() => {
     refreshRepos().catch(() => setRepos([]));
+  }, []);
+
+  useEffect(() => {
+    setIsWindows(/Windows/i.test(navigator.userAgent));
   }, []);
 
   async function syncRepo(repoId: string) {
@@ -181,7 +205,7 @@ export default function ReposPage() {
                 onClick={() => setSource("remote")}
                 className={`h-9 rounded px-3 text-sm font-medium transition ${source === "remote" ? "bg-panel text-ink shadow-sm" : "text-muted hover:text-ink"}`}
               >
-                GitHub 地址
+                仓库地址
               </button>
               <button
                 type="button"
@@ -285,13 +309,23 @@ export default function ReposPage() {
 
             {source === "remote" && (
               <label className="text-sm font-medium text-ink lg:col-span-2">
-                下载父目录
-                <input
-                  className="mt-2 w-full rounded-md border border-line bg-panel px-3 py-2 outline-none transition focus:border-sage-600 focus:ring-2 focus:ring-sage-100"
-                  value={cloneParentDir}
-                  onChange={(event) => setCloneParentDir(event.target.value)}
-                  placeholder="例如 D:\\code\\repos，留空则使用默认缓存目录"
-                />
+                下载到
+                <div className="mt-2 flex items-center gap-2">
+                  <input
+                    className="min-w-0 flex-1 rounded-md border border-line bg-panel px-3 py-2 outline-none transition focus:border-sage-600 focus:ring-2 focus:ring-sage-100"
+                    value={cloneParentDir}
+                    onChange={(event) => setCloneParentDir(event.target.value)}
+                    placeholder={cloneParentPlaceholder}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setDirPickerOpen(true)}
+                    className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-line bg-panel text-faint transition hover:bg-sage-100 hover:text-ink"
+                    title="选择目录"
+                  >
+                    <Folder className="h-4 w-4" />
+                  </button>
+                </div>
               </label>
             )}
           </div>
@@ -397,7 +431,13 @@ export default function ReposPage() {
           </div>
           <div className="rounded-md bg-panel p-3">
             <div className="font-medium text-ink">Webhook 实时触发</div>
-            <p className="mt-1 break-all">GitHub Webhook URL：{API_BASE_URL}/api/webhooks/github</p>
+            <p className="mt-1 break-all">
+              GitHub：{API_BASE_URL}/api/webhooks/github
+              <br />
+              GitLab：{API_BASE_URL}/api/webhooks/gitlab
+              <br />
+              Gitee：{API_BASE_URL}/api/webhooks/gitee
+            </p>
           </div>
           <div className="rounded-md bg-panel p-3">
             <div className="font-medium text-ink">定时同步兜底</div>
@@ -405,6 +445,16 @@ export default function ReposPage() {
           </div>
         </div>
       </Card>
+
+      {isDirPickerOpen && (
+        <DirectoryPicker
+          onSelect={(path) => {
+            setCloneParentDir(path);
+            setDirPickerOpen(false);
+          }}
+          onClose={() => setDirPickerOpen(false)}
+        />
+      )}
     </>
   );
 }

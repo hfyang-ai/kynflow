@@ -54,14 +54,16 @@ from app.schemas.repos import (
     RepoSyncResponse,
 )
 from app.services.code_analysis import sync_repository_code_analysis_by_id
-from app.services.github.client import GitHubClient
+from app.services.providers.registry import SUPPORTED_SYNC_PROVIDERS, get_provider
 from app.services.rag.vector_store import delete_milvus_documents
 from app.services.repos_sync import sync_repository
 
 router = APIRouter()
 
-SUPPORTED_CONNECT_PROVIDERS = {"github", "github_compatible"}
+SUPPORTED_CONNECT_PROVIDERS = SUPPORTED_SYNC_PROVIDERS
 GITHUB_HOSTS = {"github.com", "www.github.com"}
+GITLAB_HOSTS = {"gitlab.com", "www.gitlab.com"}
+GITEE_HOSTS = {"gitee.com", "www.gitee.com"}
 
 
 @dataclass(frozen=True)
@@ -138,7 +140,7 @@ def _parse_git_remote_url(remote_url: str) -> GitRemoteInfo:
             detail=f"Cannot parse owner/repository from git remote URL: {remote_url}",
         )
 
-    owner = parts[-2]
+    owner = "/".join(parts[:-1])
     repo = re.sub(r"\.git$", "", parts[-1], flags=re.IGNORECASE)
     if not owner or not repo:
         raise HTTPException(
@@ -179,22 +181,38 @@ def _inspect_local_repository(raw_path: str) -> tuple[Path, GitRemoteInfo]:
 
 def _infer_provider(requested_provider: str | None, remote_host: str | None) -> str:
     provider = requested_provider or "github"
-    if remote_host and remote_host not in GITHUB_HOSTS and provider == "github":
-        return "github_compatible"
+    host = (remote_host or "").lower()
+    if provider == "github":
+        if host in GITLAB_HOSTS:
+            return "gitlab"
+        if host in GITEE_HOSTS:
+            return "gitee"
+        if host and host not in GITHUB_HOSTS:
+            return "github_compatible"
     return provider
 
 
 def _effective_api_base_url(
     provider: str, raw_base_url: str | None, remote_host: str | None
 ) -> str | None:
-    if provider == "github":
-        return "https://api.github.com"
+    defaults = {
+        "github": "https://api.github.com",
+        "gitlab": "https://gitlab.com/api/v4",
+        "gitee": "https://gitee.com/api/v5",
+    }
+    if provider in defaults:
+        return defaults[provider]
     base_url = _clean_text(raw_base_url)
     if base_url:
         return base_url.rstrip("/")
     if remote_host and remote_host not in GITHUB_HOSTS:
         return f"https://{remote_host}/api/v3"
     return None
+
+
+def _default_clone_url(provider: str, owner: str, repo_name: str) -> str:
+    host = {"gitlab": "gitlab.com", "gitee": "gitee.com"}.get(provider, "github.com")
+    return f"https://{host}/{owner}/{repo_name}.git"
 
 
 def _clone_target_from_parent(raw_parent: str, repo_name: str) -> Path:
@@ -288,7 +306,7 @@ async def connect_repo(
     if provider not in SUPPORTED_CONNECT_PROVIDERS:
         raise HTTPException(
             status_code=400,
-            detail=f"{provider} real connection is not implemented yet. Use demo mode or github_compatible with a GitHub-compatible REST API.",
+            detail=f"{provider} real connection is not implemented yet.",
         )
 
     if not local_path and clone_parent_dir:
@@ -304,14 +322,14 @@ async def connect_repo(
         "description": "Demo repository for Kynflow",
         "default_branch": remote_info.default_branch
         if remote_info and remote_info.default_branch
-        else "main",
+        else ("master" if provider == "gitee" else "main"),
         "clone_url": remote_info.clone_url
         if remote_info
-        else f"https://github.com/{owner}/{repo_name}.git",
+        else _default_clone_url(provider, owner or "", repo_name or ""),
     }
     if not payload.demo_mode:
         try:
-            repo_data = await GitHubClient(token, base_url).get_repo(
+            repo_data = await get_provider(provider, token, base_url).get_repo(
                 owner or "", repo_name or ""
             )
         except Exception as exc:
@@ -342,7 +360,7 @@ async def connect_repo(
     repo.clone_url = repo_data.get("clone_url") or (
         remote_info.clone_url
         if remote_info
-        else f"https://github.com/{owner}/{repo_name}.git"
+        else _default_clone_url(provider, owner or "", repo_name or "")
     )
     repo.local_path = str(checkout_path) if checkout_path else None
     repo.checkout_mode = checkout_mode

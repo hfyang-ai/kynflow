@@ -5,6 +5,7 @@ from app.core.config import settings
 from app.db.models import Repository
 from app.db.session import SessionLocal
 from app.schemas.repos import RepoSyncRequest
+from app.services.providers.registry import SUPPORTED_SYNC_PROVIDERS
 from app.services.repos_sync import sync_repository_by_id
 
 logger = logging.getLogger(__name__)
@@ -17,7 +18,7 @@ async def periodic_repo_sync_loop() -> None:
         try:
             repos = (
                 db.query(Repository)
-                .filter(Repository.provider.in_(["github", "github_compatible"]))
+                .filter(Repository.provider.in_(SUPPORTED_SYNC_PROVIDERS))
                 .all()
             )
             repo_ids = [repo.id for repo in repos]

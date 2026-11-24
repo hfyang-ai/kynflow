@@ -541,8 +541,8 @@ export function parseRepositoryInput(value: string): { owner: string; repo: stri
     .filter(Boolean);
   if (parts.length < 2) return null;
 
-  const owner = parts[0];
-  const repo = parts[1].replace(/\.git$/i, "");
+  const owner = parts.slice(0, -1).join("/");
+  const repo = parts[parts.length - 1].replace(/\.git$/i, "");
   if (!owner || !repo) return null;
   return { owner, repo };
 }

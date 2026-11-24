@@ -16,18 +16,58 @@ from app.db.models import (
     WorkflowRun,
 )
 from app.schemas.repos import RepoSyncRequest, RepoSyncResponse
-from app.services.github.actions import (
-    get_workflow_run_logs,
-    list_workflow_run_jobs,
-    list_workflow_runs,
-)
 from app.services.github.client import GitHubRateLimitError
-from app.services.github.issues import list_issues
-from app.services.github.pull_requests import (
-    list_pull_request_files,
-    list_pull_request_review_comments,
-    list_pull_requests,
-)
+from app.services.providers import ProviderRateLimitError
+from app.services.providers.registry import SUPPORTED_SYNC_PROVIDERS, get_provider
+
+# 限流错误统一捕获（GitHub / GitLab / Gitee）。
+RATE_LIMIT_ERRORS = (ProviderRateLimitError, GitHubRateLimitError)
+
+
+# ---------------------------------------------------------------------------
+# 模块级 loader：provider 无关的门面，供 sync_repository 调用。
+# 保留这些模块级名字，是为了让既有测试能通过 monkeypatch 拦截同步数据源。
+# ---------------------------------------------------------------------------
+async def list_issues(provider, owner, repo, *, token=None, limit=None, base_url=None):
+    return await get_provider(provider, token, base_url).list_issues(
+        owner, repo, limit=limit
+    )
+
+
+async def list_pull_requests(provider, owner, repo, *, token=None, limit=None, base_url=None):
+    return await get_provider(provider, token, base_url).list_merge_requests(
+        owner, repo, limit=limit
+    )
+
+
+async def list_pull_request_files(provider, owner, repo, number, *, token=None, base_url=None):
+    return await get_provider(provider, token, base_url).list_merge_request_files(
+        owner, repo, number
+    )
+
+
+async def list_pull_request_review_comments(provider, owner, repo, number, *, token=None, base_url=None):
+    return await get_provider(provider, token, base_url).list_merge_request_comments(
+        owner, repo, number
+    )
+
+
+async def list_workflow_runs(provider, owner, repo, *, token=None, limit=None, base_url=None):
+    return await get_provider(provider, token, base_url).list_workflow_runs(
+        owner, repo, limit=limit
+    )
+
+
+async def list_workflow_run_jobs(provider, owner, repo, run_id, *, token=None, base_url=None):
+    return await get_provider(provider, token, base_url).list_workflow_run_jobs(
+        owner, repo, run_id
+    )
+
+
+async def get_workflow_run_logs(provider, owner, repo, run_id, *, token=None, base_url=None, max_chars=80000):
+    return await get_provider(provider, token, base_url).get_workflow_run_logs(
+        owner, repo, run_id, max_chars=max_chars
+    )
 
 
 def parse_github_datetime(value: str | None) -> datetime | None:
@@ -43,9 +83,10 @@ def login_of(user: dict | None) -> str | None:
 async def sync_repository(
     db: Session, repo: Repository, payload: RepoSyncRequest
 ) -> RepoSyncResponse:
-    if repo.provider not in {"github", "github_compatible"}:
+    provider = repo.provider
+    if provider not in SUPPORTED_SYNC_PROVIDERS:
         raise HTTPException(
-            status_code=400, detail=f"{repo.provider} sync is not implemented yet"
+            status_code=400, detail=f"{provider} sync is not implemented yet"
         )
 
     synced = {"issues": 0, "pull_requests": 0, "workflow_runs": 0}
@@ -55,10 +96,27 @@ async def sync_repository(
         else None
     )
     base_url = repo.api_base_url
+    client = get_provider(provider, token, base_url)
+    # 平台未支持的数据源（如 Gitee 的 CI）标记为 unsupported，而非误报为空。
+    sync_issues = payload.sync_issues and "issues" not in client.unsupported_sources
+    sync_pull_requests = (
+        payload.sync_pull_requests and "pull_requests" not in client.unsupported_sources
+    )
+    sync_workflow_runs = (
+        payload.sync_workflow_runs
+        and "workflow_runs" not in client.unsupported_sources
+    )
     sources = {
         key: {"status": "skipped", "count": 0, "complete": False, "pages": 0}
         for key in synced
     }
+    for source_name, enabled, requested in [
+        ("issues", sync_issues, payload.sync_issues),
+        ("pull_requests", sync_pull_requests, payload.sync_pull_requests),
+        ("workflow_runs", sync_workflow_runs, payload.sync_workflow_runs),
+    ]:
+        if requested and not enabled:
+            sources[source_name]["status"] = "unsupported"
     errors: list[str] = []
     rate_limit_hint: str | None = None
     retry_after_seconds: int | None = None
@@ -67,7 +125,7 @@ async def sync_repository(
         nonlocal rate_limit_hint, retry_after_seconds
         try:
             items = await loader(*args, **kwargs)
-        except GitHubRateLimitError as exc:
+        except RATE_LIMIT_ERRORS as exc:
             # 限流是可重试的容量问题，单独记录，避免和权限/网络失败混为一谈。
             errors.append(f"{source}{'/' + detail if detail else ''}: {exc}")
             sources[source]["status"] = "partial" if detail else "failed"
@@ -100,10 +158,11 @@ async def sync_repository(
             }
         return items
 
-    if payload.sync_issues:
+    if sync_issues:
         remote_issues = await fetch(
             "issues",
             list_issues,
+            provider,
             repo.owner,
             repo.name,
             token=token,
@@ -144,10 +203,11 @@ async def sync_repository(
             issue.closed_at = parse_github_datetime(item.get("closed_at"))
             synced["issues"] += 1
 
-    if payload.sync_pull_requests:
+    if sync_pull_requests:
         remote_prs = await fetch(
             "pull_requests",
             list_pull_requests,
+            provider,
             repo.owner,
             repo.name,
             token=token,
@@ -186,6 +246,7 @@ async def sync_repository(
             files = await fetch(
                 "pull_requests",
                 list_pull_request_files,
+                provider,
                 repo.owner,
                 repo.name,
                 pr.number,
@@ -209,6 +270,7 @@ async def sync_repository(
             review_comments = await fetch(
                 "pull_requests",
                 list_pull_request_review_comments,
+                provider,
                 repo.owner,
                 repo.name,
                 pr.number,
@@ -240,10 +302,11 @@ async def sync_repository(
                 )
             synced["pull_requests"] += 1
 
-    if payload.sync_workflow_runs:
+    if sync_workflow_runs:
         remote_runs = await fetch(
             "workflow_runs",
             list_workflow_runs,
+            provider,
             repo.owner,
             repo.name,
             token=token,
@@ -276,6 +339,7 @@ async def sync_repository(
                 jobs = await fetch(
                     "workflow_runs",
                     list_workflow_run_jobs,
+                    provider,
                     repo.owner,
                     repo.name,
                     run.github_run_id,
@@ -309,6 +373,7 @@ async def sync_repository(
                 logs = await fetch(
                     "workflow_runs",
                     get_workflow_run_logs,
+                    provider,
                     repo.owner,
                     repo.name,
                     run.github_run_id,
@@ -320,7 +385,11 @@ async def sync_repository(
                     run.logs_text = logs
             synced["workflow_runs"] += 1
 
-    requested = [item for item in sources.values() if item["status"] != "skipped"]
+    requested = [
+        item
+        for item in sources.values()
+        if item["status"] not in {"skipped", "unsupported"}
+    ]
     if not requested:
         status = "skipped"
     elif all(item["status"] == "failed" for item in requested):

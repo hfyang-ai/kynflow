@@ -152,7 +152,8 @@ def _stored_checkout_path(repo: Repository) -> Path | None:
 def _clone_url(repo: Repository) -> str:
     if repo.clone_url:
         return repo.clone_url
-    return f"https://github.com/{repo.owner}/{repo.name}.git"
+    host = {"gitlab": "gitlab.com", "gitee": "gitee.com"}.get(repo.provider, "github.com")
+    return f"https://{host}/{repo.owner}/{repo.name}.git"
 
 
 def _clone_url_with_token(url: str, token: str | None) -> str:

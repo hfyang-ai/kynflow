@@ -235,7 +235,7 @@ export function AddProjectOverlay({
                         : "text-muted hover:text-ink"
                     }`}
                   >
-                    GitHub 地址
+                    仓库地址
                   </button>
                   <button
                     type="button"
@@ -253,7 +253,7 @@ export function AddProjectOverlay({
                 {source === "remote" ? (
                   <div className="grid gap-4">
                     <label className="text-sm font-medium text-ink">
-                      GitHub 地址
+                      仓库地址
                       <input
                         value={repoUrl}
                         onChange={(event) => onRepoUrlChange(event.target.value)}
@@ -326,6 +326,8 @@ export function AddProjectOverlay({
                     >
                       <option value="github">GitHub</option>
                       <option value="github_compatible">GitHub-compatible API</option>
+                      <option value="gitlab">GitLab</option>
+                      <option value="gitee">Gitee</option>
                     </select>
                   </label>
 
@@ -333,7 +335,7 @@ export function AddProjectOverlay({
                     API Base URL
                     <input
                       value={apiBaseUrl}
-                      disabled={provider === "github"}
+                      disabled={provider !== "github_compatible"}
                       onChange={(event) => onApiBaseUrlChange(event.target.value)}
                       className="mt-2 h-10 w-full rounded-md border border-line bg-panel px-3 text-sm outline-none transition focus:border-sage-600 focus:ring-2 focus:ring-sage-100 disabled:bg-stone-100 disabled:text-faint"
                     />

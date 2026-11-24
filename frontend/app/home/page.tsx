@@ -2222,7 +2222,9 @@ export default function DashboardPage() {
           onProviderChange={(value) => {
             setProjectProvider(value);
             if (value === "github") setProjectApiBaseUrl("https://api.github.com");
-            if (value === "github_compatible") setProjectApiBaseUrl("https://api.example.com");
+            else if (value === "github_compatible") setProjectApiBaseUrl("https://api.example.com");
+            else if (value === "gitlab") setProjectApiBaseUrl("https://gitlab.com/api/v4");
+            else if (value === "gitee") setProjectApiBaseUrl("https://gitee.com/api/v5");
           }}
           onApiBaseUrlChange={setProjectApiBaseUrl}
           onTokenChange={setProjectToken}

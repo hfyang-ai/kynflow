@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 
 from app.core.config import settings
+from app.services.providers.base import PaginatedItems, ProviderRateLimitError
 
 RATE_LIMIT_STATUSES = {403, 429}
 
@@ -40,11 +41,12 @@ def _is_rate_limited(response: httpx.Response) -> bool:
     return isinstance(message, str) and "rate limit" in message.lower()
 
 
-class GitHubRateLimitError(httpx.HTTPStatusError):
+class GitHubRateLimitError(httpx.HTTPStatusError, ProviderRateLimitError):
     """GitHub rejected the call because the API quota is exhausted.
 
     Subclasses ``httpx.HTTPStatusError`` so existing ``except httpx.HTTPError``
-    call sites keep working while the message stays actionable.
+    call sites keep working, and ``ProviderRateLimitError`` so the provider-agnostic
+    sync layer can catch GitHub / GitLab / Gitee rate limits uniformly.
     """
 
     def __init__(self, response: httpx.Response, *, authenticated: bool) -> None:
@@ -82,15 +84,6 @@ class GitHubRateLimitError(httpx.HTTPStatusError):
             else "；当前为匿名访问（60 次/小时），配置 GITHUB_TOKEN 可提升至 5000 次/小时"
         )
         return f"GitHub 限流：剩余额度 {quota}，请{when}再试{hint}"
-
-
-class PaginatedItems(list[dict]):
-    """List-compatible result with coverage information for repository sync."""
-
-    def __init__(self, items: list[dict], *, complete: bool, pages: int) -> None:
-        super().__init__(items)
-        self.complete = complete
-        self.pages = pages
 
 
 class GitHubClient:
