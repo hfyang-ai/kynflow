@@ -7,13 +7,18 @@ from typing import Protocol
 
 @dataclass
 class Symbol:
-    """A single top-level-ish code symbol (function / class / interface / ...)."""
+    """A single top-level-ish code symbol (function / class / interface / ...).
+
+    ``parent`` 是最近一层类级容器（class / struct / interface / module / namespace）
+    的名字，用于把 ``Class.method`` 与同名顶层函数区分开；无法确定时为 None。
+    """
 
     name: str
     kind: str
     language: str
     start_line: int
     end_line: int | None = None
+    parent: str | None = None
 
 
 @dataclass

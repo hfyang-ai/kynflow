@@ -4,12 +4,20 @@
 的 path/name/kind/start_line/end_line——直接来自 tree-sitter 精确产出，无推断。
 
 - code.read_symbol(path, name)：返回单个符号的完整函数体（按 start/end 行号切片）。
-- code.outline(path)：返回文件的符号地图（name/kind/start/end）。
-- code.find_symbol(name)：跨文件按符号名精确查找，返回列表（不覆盖同名）。
-- code.pr_changed_symbols(pr_number)：PR 变更文件内的符号清单（touched-file 近似）。
+- code.outline(path, offset, limit)：返回文件的符号地图，按 offset/limit 分页。
+- code.find_symbol(name)：跨文件按符号名查找，单次最多 20 条并标记 truncated。
+- code.pr_changed_symbols(pr_number)：PR 变更文件内的符号清单（touched-file 近似），
+  单次最多 40 条。
+
+符号清单类工具都返回 JSON，一旦被投影层按 token 预算裁剪就是非法 JSON，因此
+条数上限必须在工具层保证（见 OUTLINE_PAGE_SIZE / FIND_SYMBOL_MAX_ROWS /
+PR_CHANGED_MAX_ROWS），而不是依赖下游截断。
 
 read_symbol 返回 ``read_range``，供 ChatAgent 记录 read_coverage，避免后续
 read_file 重复读取同一区间。
+
+同名符号（如两个类各有一个 ``run``）用 ``Class.run`` 限定名消歧：符号的
+``parent`` 由解析器写入 ``meta["parent"]``，这里在 Python 层过滤，不依赖 JSON 查询。
 """
 
 import json
@@ -31,13 +39,19 @@ from app.tools.workspace import (
 
 # 单个符号体最多返回的行数，超出截断并提示续读，避免超大符号抵消「省 token」收益。
 SYMBOL_MAX_LINES = 300
+OUTLINE_PAGE_SIZE = 40
+FIND_SYMBOL_MAX_ROWS = 20
+PR_CHANGED_MAX_ROWS = 40
 
 
 class ReadSymbolParams(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     path: str = Field(min_length=1, description="相对工作区的文件路径")
-    name: str = Field(min_length=1, description="符号名（函数/类/方法等）")
+    name: str = Field(
+        min_length=1,
+        description="符号名，支持 Class.method 限定名；同名符号必须用限定名或 kind 消歧",
+    )
     kind: str | None = Field(default=None, description="符号类型，用于同名符号消歧")
     pr_number: int | None = Field(
         default=None, description="指定 PR 快照，默认主分支快照"
@@ -48,6 +62,17 @@ class OutlineParams(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     path: str = Field(min_length=1, description="相对工作区的文件路径")
+    offset: int = Field(
+        default=0, ge=0, description="从第几个符号开始返回，用于分页续读"
+    )
+    limit: int = Field(
+        default=OUTLINE_PAGE_SIZE,
+        ge=1,
+        # 上界放宽到 200 是为了不把超限变成校验错误（那会浪费模型一步）；
+        # 工具内部会 clamp 到 OUTLINE_PAGE_SIZE，避免整份 JSON 超出观测预算。
+        le=200,
+        description=f"本次最多返回多少个符号，上限 {OUTLINE_PAGE_SIZE}",
+    )
     pr_number: int | None = Field(
         default=None, description="指定 PR 快照，默认主分支快照"
     )
@@ -56,7 +81,10 @@ class OutlineParams(BaseModel):
 class FindSymbolParams(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    name: str = Field(min_length=1, description="符号名")
+    name: str = Field(
+        min_length=1,
+        description="符号名；exact 模式支持 Class.method 限定名，prefix/contains 按字面前缀/子串匹配",
+    )
     kind: str | None = Field(default=None, description="符号类型过滤")
     match: Literal["exact", "prefix", "contains"] = Field(
         default="exact",
@@ -82,6 +110,26 @@ def _no_repo() -> dict[str, Any]:
         "answer": "当前会话未关联仓库，无法查询代码符号。",
         "citations": [],
     }
+
+
+def _symbol_parent(symbol: CodeSymbol) -> str | None:
+    """符号所属的类级容器名（``meta["parent"]``），顶层符号返回 None。"""
+    meta = symbol.meta if isinstance(symbol.meta, dict) else {}
+    parent = meta.get("parent")
+    return str(parent) if parent else None
+
+
+def _split_qualified(name: str) -> tuple[str | None, str]:
+    """``"Class.method"`` → ``("Class", "method")``；无点号时 parent 为 None。"""
+    parent, _, leaf = name.rpartition(".")
+    if not parent or not leaf:
+        return None, name
+    return parent, leaf
+
+
+def _qualified_name(symbol: CodeSymbol) -> str:
+    parent = _symbol_parent(symbol)
+    return f"{parent}.{symbol.name}" if parent else symbol.name
 
 
 def _symbol_rows(
@@ -119,13 +167,19 @@ def _symbol_rows(
 
 
 def _symbol_brief(symbol: CodeSymbol) -> dict[str, Any]:
-    return {
+    brief: dict[str, Any] = {
         "path": symbol.path,
         "name": symbol.name,
         "kind": symbol.kind,
         "start": symbol.start_line,
         "end": symbol.end_line,
     }
+    parent = _symbol_parent(symbol)
+    if parent:
+        # 同时给限定名，模型可以直接拿它回填 code.read_symbol 的 name。
+        brief["parent"] = parent
+        brief["qualified"] = f"{parent}.{symbol.name}"
+    return brief
 
 
 def _numbered_lines(lines: list[str], start: int, end: int) -> str:
@@ -145,15 +199,21 @@ async def read_symbol_tool(
     file_path = _workspace_path(workspace_root, params.path)
     relative = _workspace_relative(file_path, workspace_root)
 
+    parent, leaf = _split_qualified(params.name)
     rows = _symbol_rows(
-        ctx, path=relative, name=params.name, pr_number=params.pr_number, limit=50
+        ctx, path=relative, name=leaf, pr_number=params.pr_number, limit=50
     )
+    if parent:
+        rows = [row for row in rows if _symbol_parent(row) == parent]
     if params.kind:
         rows = [row for row in rows if row.kind == params.kind]
 
     if not rows:
+        qualified_hint = f"未在 {relative} 找到名为「{params.name}」的符号定义"
+        if parent:
+            qualified_hint += f"（限定名会被拆成 parent={parent}、name={leaf}）"
         answer = (
-            f"未在 {relative} 找到名为「{params.name}」的符号定义"
+            f"{qualified_hint}"
             f"{f'（kind={params.kind}）' if params.kind else ''}。"
             "请用 code.outline 查看该文件已索引的符号，或改用 read_file 直接读文件。"
         )
@@ -174,9 +234,12 @@ async def read_symbol_tool(
 
     if len(rows) > 1:
         briefs = [_symbol_brief(row) for row in rows]
+        candidates = "、".join(dict.fromkeys(_qualified_name(row) for row in rows))
         answer = (
-            f"{relative} 里有 {len(rows)} 个名为「{params.name}」的符号，"
-            "为避免读错符号体，请用 code.read_symbol 补充 kind 参数消歧：\n"
+            f"{relative} 里有 {len(rows)} 个名为「{leaf}」的符号，"
+            f"候选限定名：{candidates}。"
+            "为避免读错符号体，请用 code.read_symbol 传入限定名"
+            "（如 Class.method）或补充 kind 参数消歧：\n"
             + json.dumps(briefs, ensure_ascii=False)
         )
         return {
@@ -273,22 +336,37 @@ async def outline_tool(
     file_path = _workspace_path(workspace_root, params.path)
     relative = _workspace_relative(file_path, workspace_root)
 
-    rows = _symbol_rows(
-        ctx, path=relative, pr_number=params.pr_number, limit=500
-    )
+    # 先在 SQL 侧取到上限（500），再在内存里分页：模型需要 total_symbols 才能
+    # 判断「还要不要翻下一屏」。超过 500 个符号的文件 total 会封顶在 500。
+    rows = _symbol_rows(ctx, path=relative, pr_number=params.pr_number, limit=500)
     if not rows:
         answer = (
             f"{relative} 没有已索引的符号。请确认仓库已同步代码图，"
             "或改用 read_file 直接读文件。"
         )
     else:
-        answer = json.dumps(
-            {
-                "path": relative,
-                "symbols": [_symbol_brief(row) for row in rows],
-            },
-            ensure_ascii=False,
-        )
+        # 调用方传再大的 limit 也只给一页：整份 JSON 被裁就是非法 JSON。
+        page_size = min(params.limit, OUTLINE_PAGE_SIZE)
+        page = rows[params.offset : params.offset + page_size]
+        next_offset = params.offset + len(page)
+        payload: dict[str, Any] = {
+            "path": relative,
+            "total_symbols": len(rows),
+            "returned": len(page),
+            "next_offset": next_offset if next_offset < len(rows) else None,
+            "symbols": [_symbol_brief(row) for row in page],
+        }
+        if not page:
+            payload["hint"] = (
+                f"offset={params.offset} 超出符号总数 {len(rows)}，"
+                "请从 offset=0 重新开始。"
+            )
+        elif payload["next_offset"] is not None:
+            payload["hint"] = (
+                f"还有 {len(rows) - next_offset} 个符号未返回，"
+                f"续读请用 offset={next_offset}。"
+            )
+        answer = json.dumps(payload, ensure_ascii=False)
     return {
         "route": "code_outline",
         "tool_calls": [
@@ -309,14 +387,25 @@ async def find_symbol_tool(
     if ctx.repo is None:
         return _no_repo()
     params = FindSymbolParams.model_validate(input_data)
+    parent: str | None = None
+    leaf = params.name
+    if params.match == "exact":
+        parent, leaf = _split_qualified(params.name)
+    # 多取一条用于探测「是否还有更多」，避免模型把「恰好 N 条」误当成全部命中。
+    # max_rows 是本次真正允许返回的条数：既受调用方 limit 约束，也受系统上限约束。
+    max_rows = min(params.limit, FIND_SYMBOL_MAX_ROWS)
     rows = _symbol_rows(
         ctx,
-        name=params.name,
+        name=leaf,
         kind=params.kind,
         pr_number=params.pr_number,
-        limit=min(params.limit, 100),
+        limit=max_rows + 1,
         name_match=params.match,
     )
+    if parent:
+        rows = [row for row in rows if _symbol_parent(row) == parent]
+    truncated = len(rows) > max_rows
+    rows = rows[:max_rows]
     if not rows:
         match_desc = {
             "exact": f"精确名为「{params.name}」",
@@ -331,7 +420,24 @@ async def find_symbol_tool(
             "或改用 workspace.search_code 做文本检索。"
         )
     else:
-        answer = json.dumps([_symbol_brief(row) for row in rows], ensure_ascii=False)
+        # 返回对象而不是裸数组：truncated 必须和 symbols 在同一个 JSON 里，
+        # 否则「结果不完整」这件事只能靠追加文本说明，反而破坏 JSON 可解析性。
+        payload: dict[str, Any] = {
+            "total_returned": len(rows),
+            "truncated": truncated,
+            "symbols": [_symbol_brief(row) for row in rows],
+        }
+        if truncated:
+            payload["hint"] = (
+                f"已达到单次返回上限 {max_rows} 条，结果可能不完整；"
+                + (
+                    f"请调大 limit（上限 {FIND_SYMBOL_MAX_ROWS}），"
+                    if max_rows < FIND_SYMBOL_MAX_ROWS
+                    else ""
+                )
+                + "或用更精确的名字（match=exact + Class.method 限定名）缩小范围。"
+            )
+        answer = json.dumps(payload, ensure_ascii=False)
     return {
         "route": "code_find_symbol",
         "tool_calls": [
@@ -378,7 +484,12 @@ async def pr_changed_symbols_tool(
             "citations": [],
         }
 
-    rows = query_pr_symbols(ctx.db, pr, limit=min(params.limit, 200))
+    # 多取一条探测截断：PR 变更文件多时符号可达数百个，一次全返回既超观测预算，
+    # 又会在投影层被切成半截 JSON。
+    max_rows = min(params.limit, PR_CHANGED_MAX_ROWS)
+    rows = query_pr_symbols(ctx.db, pr, limit=max_rows + 1)
+    truncated = len(rows) > max_rows
+    rows = rows[:max_rows]
     if not rows:
         answer = (
             f"PR #{pr.number} 的变更文件里没有已索引的符号"
@@ -392,9 +503,12 @@ async def pr_changed_symbols_tool(
             + json.dumps([_symbol_brief(row) for row in rows], ensure_ascii=False)
             + "\n\n要读某个符号体，请用 code.read_symbol(path, name)。"
         )
-        citations = [
-            {"type": "pull_request", "id": str(pr.id), "title": pr.title}
-        ]
+        if truncated:
+            answer += (
+                f"\n（已达到单次返回上限 {max_rows} 条，结果可能不完整；"
+                "需要完整清单请按文件路径用 code.outline 逐个查看。）"
+            )
+        citations = [{"type": "pull_request", "id": str(pr.id), "title": pr.title}]
     return {
         "route": "code_pr_changed_symbols",
         "tool_calls": [

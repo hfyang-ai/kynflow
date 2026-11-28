@@ -1434,6 +1434,79 @@ def test_runtime_tool_context_preserves_read_file_content() -> None:
     assert "92: line92" in read_preview
 
 
+def test_runtime_tool_context_keeps_read_symbol_body() -> None:
+    """符号体同样是答案原材料，不能走 per_item 均分（上界 1400）被腰斩。
+
+    回归场景：code.read_symbol 返回约 1800 tokens 的函数体，周围还有 19 条
+    搜索结果压预算。若按 per_item 裁剪，函数会在中间断开且不给提示，模型会
+    误以为函数到那里就结束了。
+    """
+    agent = ChatAgent(model=ScriptedToolModel())  # type: ignore[arg-type]
+    body = "\n".join(
+        f"{i}:     value_{i} = compute(alpha_{i}, beta_{i})" for i in range(1, 150)
+    )
+    symbol_item = {
+        "tool_name": "code.read_symbol",
+        "arguments": {"path": "a.py", "name": "run"},
+        "observation": {
+            "route": "code_read_symbol",
+            "answer_preview": f"a.py:1-149（符号 run[function]）\n{body}",
+        },
+    }
+    others = [
+        {
+            "tool_name": "workspace.search_code",
+            "arguments": {"pattern": "x"},
+            "observation": {
+                "route": "workspace_search_code",
+                "answer_preview": f"result-{i} " + "x" * 800,
+            },
+        }
+        for i in range(19)
+    ]
+    state: dict[str, Any] = {
+        "observations": [*others, symbol_item],
+        "agent_events": [],
+    }
+
+    prompt_observations, _events, _stats = agent._runtime_tool_context(state)
+    preview = next(
+        (
+            item["observation"].get("answer_preview", "")
+            for item in prompt_observations
+            if item.get("tool_name") == "code.read_symbol"
+            and isinstance(item.get("observation"), dict)
+        ),
+        "",
+    )
+    assert preview, "read_symbol 结果不应被投影省略"
+    assert "149:     value_149 = compute(alpha_149, beta_149)" in preview
+    assert "已截断" not in preview
+
+
+def test_runtime_tool_context_marks_truncation_with_notice() -> None:
+    """被投影层裁掉内容时必须留痕，否则模型不知道结果不完整。"""
+    agent = ChatAgent(model=ScriptedToolModel())  # type: ignore[arg-type]
+    state: dict[str, Any] = {
+        "observations": [
+            {
+                "tool_name": "workspace.search_code",
+                "arguments": {"pattern": "x"},
+                "observation": {
+                    "route": "workspace_search_code",
+                    "answer_preview": "hit " * 6000,
+                },
+            }
+        ],
+        "agent_events": [],
+    }
+
+    prompt_observations, _events, _stats = agent._runtime_tool_context(state)
+    preview = prompt_observations[0]["observation"]["answer_preview"]
+    assert "已截断" in preview
+    assert "观测预算" in preview
+
+
 class RepeatedSearchQueryModel:
     """同一 query 换 path 反复搜：第 2 次应被 guard 拦截，模型换路后作答。"""
 
@@ -1740,3 +1813,43 @@ async def test_chat_agent_guards_symbol_search_exhaustion() -> None:
         and event["guard"] == "symbol_search_exhaustion"
         for event in final["agent_events"]
     )
+
+
+def _symbol_exhaustion_call() -> dict[str, Any]:
+    return {
+        "reason": "symbol_search_exhaustion",
+        "tool_name": "workspace.search_code",
+        "arguments": {"query": "def run", "path": "."},
+        "query": "def run",
+        "repeat_count": 4,
+        "fingerprint": "symbol:def run",
+    }
+
+
+def test_guard_hint_prefers_symbol_tools_when_available() -> None:
+    """会话里有 code.* 工具时，符号穷举的引导必须指向它们而不是 read_file。"""
+    agent = ChatAgent(model=None)
+    state = {
+        "tool_name_map": {
+            "workspace__search_code": "workspace.search_code",
+            "code__find_symbol": "code.find_symbol",
+            "code__read_symbol": "code.read_symbol",
+        }
+    }
+
+    hint = agent._guard_hint(_symbol_exhaustion_call(), state)
+
+    assert "code.find_symbol" in hint
+    assert "Class.method" in hint
+    assert "code.read_symbol" in hint
+
+
+def test_guard_hint_without_symbol_tools_falls_back_to_read_file() -> None:
+    """没有 code.* 工具时不能引导模型调用不存在的工具。"""
+    agent = ChatAgent(model=None)
+    state = {"tool_name_map": {"workspace__search_code": "workspace.search_code"}}
+
+    hint = agent._guard_hint(_symbol_exhaustion_call(), state)
+
+    assert "code.find_symbol" not in hint
+    assert "read_file" in hint

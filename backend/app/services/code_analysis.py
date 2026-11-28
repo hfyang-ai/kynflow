@@ -334,7 +334,9 @@ def _sync_code_graph(
                 commit_sha=commit_sha,
                 pr_id=pr_id,
                 pr_number=pr_number,
-                meta={},
+                # parent 落在 meta 里而不是新增列：本项目用 create_all() 建表、
+                # 没有迁移工具，加列会让已有库直接报缺列。查询侧在 Python 层过滤。
+                meta={"parent": sym.parent} if sym.parent else {},
             )
             db.add(row)
             symbol_rows.append(row)

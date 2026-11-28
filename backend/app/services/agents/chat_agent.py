@@ -40,6 +40,18 @@ ToolErrorKind = Literal[
     "tool_runtime_error",
 ]
 
+_FIXED_BUDGET_TOOLS = frozenset(
+    {
+        "workspace.read_file",
+        "code.read_symbol",
+        "code.outline",
+        "code.find_symbol",
+        "code.pr_changed_symbols",
+    }
+)
+
+_FIXED_TOOL_BUDGET_TOKENS = 4000
+
 
 def _as_positive_int(value: Any, default: int) -> int:
     try:
@@ -47,6 +59,23 @@ def _as_positive_int(value: Any, default: int) -> int:
     except (TypeError, ValueError):
         return default
     return parsed if parsed >= 1 else default
+
+
+def _clip_with_notice(text: str, budget: int) -> str:
+    """按 token 预算裁剪，并在真的裁掉内容时留一行痕迹。
+
+    read_file 的头部自带「还有 N 行未读，续读请用 start_line=X」，即使尾部被裁，
+    模型也知道要续读；但 read_symbol 的头部只有符号名与行区间，尾部被静默切掉时
+    模型会误以为函数体就到这里结束，进而基于不完整的代码作答。符号体被工具层
+    按 SYMBOL_MAX_LINES 截断时也有提示，投影层不应该比它更沉默。
+    """
+    clipped = clip_to_token_budget(text, budget)
+    if len(clipped) >= len(text):
+        return clipped
+    return (
+        f"{clipped}\n[已截断：本条结果超出 {budget} tokens 观测预算，末尾内容未显示。"
+        "完整结果保存在本轮 transcript，需要剩余部分请按工具返回的行号续读。]"
+    )
 
 
 class GenericToolArgs(BaseModel):
@@ -628,42 +657,7 @@ class ChatAgent(BaseAgent):
                 # 由 max_steps 兜底防无限重试。
                 next_state["pending_tool_calls"] = []
                 next_state["route"] = "tool_loop_guard"
-                reason = str(repeated.get("reason") or "")
-                if reason == "redundant_read":
-                    guard_hint = (
-                        f"这次 {repeated['tool_name']} 请求的 "
-                        f"{repeated['arguments'].get('path')} 这一段之前已经完整读过，"
-                        f"没有新增内容，因此本次没有执行。请不要重复读取同一段；"
-                        f"需要后续内容请从 start_line={repeated.get('next_start_line')} 续读，"
-                        f"或改读其他文件，或直接基于已读到的内容回答。"
-                    )
-                elif reason == "overlap_reread":
-                    guard_hint = (
-                        f"这次 {repeated['tool_name']} 从 start_line="
-                        f"{repeated['arguments'].get('start_line')} 重新读取了 "
-                        f"{repeated['arguments'].get('path')} 已经读过的内容，"
-                        f"只新增了尾部少量行，因此本次没有执行。请改用 "
-                        f"start_line={repeated.get('next_start_line')} 续读未读部分，"
-                        f"不要从头或从已读位置重读；也可以改读其他文件或直接回答。"
-                    )
-                elif reason == "repeated_search_query":
-                    guard_hint = (
-                        f"你已经多次用 query='{repeated.get('query')}' 搜索代码，"
-                        f"只是换了 path 参数，结果已在之前的搜索结果里，因此本次没有执行。"
-                        f"请不要换 path 重复搜同一个词；若没找到需要的内容，请换一个更精确"
-                        f"或不同的关键词，或改用 read_file 直接读文件。"
-                    )
-                elif reason == "symbol_search_exhaustion":
-                    guard_hint = (
-                        f"你已经连续多次用符号名（如 '{repeated.get('query')}'）搜索代码，"
-                        f"看起来在逐个猜测实现符号。与其继续穷举符号名，不如用 read_file "
-                        f"直接打开已定位到的相关文件查看完整内容，效率更高。本次搜索没有执行。"
-                    )
-                else:
-                    guard_hint = (
-                        "刚才请求的工具和参数与此前完全相同，本次没有执行。"
-                        "请更换检索/分析路径，或基于已有结果回答。"
-                    )
+                guard_hint = self._guard_hint(repeated, next_state)
                 next_state["observations"] = [
                     *(next_state.get("observations") or []),
                     {
@@ -819,6 +813,60 @@ class ChatAgent(BaseAgent):
             state,
             "agent_loop_stop",
             {"reason": reason, "completion_status": completion_status, **(extra or {})},
+        )
+
+    def _guard_hint(self, repeated: dict[str, Any], state: ConversationState) -> str:
+        """为被 guard 拦截的调用生成「换条路走」的引导语。
+
+        引导必须指向当前会话真实可用的工具：没有 code.* 工具时不要提它，
+        否则模型会调用一个只会返回「未关联仓库」的工具。
+        """
+        reason = str(repeated.get("reason") or "")
+        arguments = repeated.get("arguments") or {}
+        if reason == "redundant_read":
+            return (
+                f"这次 {repeated['tool_name']} 请求的 "
+                f"{arguments.get('path')} 这一段之前已经完整读过，"
+                f"没有新增内容，因此本次没有执行。请不要重复读取同一段；"
+                f"需要后续内容请从 start_line={repeated.get('next_start_line')} 续读，"
+                f"或改读其他文件，或直接基于已读到的内容回答。"
+            )
+        if reason == "overlap_reread":
+            return (
+                f"这次 {repeated['tool_name']} 从 start_line="
+                f"{arguments.get('start_line')} 重新读取了 "
+                f"{arguments.get('path')} 已经读过的内容，"
+                f"只新增了尾部少量行，因此本次没有执行。请改用 "
+                f"start_line={repeated.get('next_start_line')} 续读未读部分，"
+                f"不要从头或从已读位置重读；也可以改读其他文件或直接回答。"
+            )
+        if reason == "repeated_search_query":
+            return (
+                f"你已经多次用 query='{repeated.get('query')}' 搜索代码，"
+                f"只是换了 path 参数，结果已在之前的搜索结果里，因此本次没有执行。"
+                f"请不要换 path 重复搜同一个词；若没找到需要的内容，请换一个更精确"
+                f"或不同的关键词，或用 code.find_symbol 按符号名定位定义，"
+                f"或改用 read_file 直接读文件。"
+            )
+        if reason == "symbol_search_exhaustion":
+            available = set((state.get("tool_name_map") or {}).values())
+            if "code.find_symbol" in available:
+                return (
+                    f"你已经连续多次用符号名（如 '{repeated.get('query')}'）搜索代码，"
+                    f"看起来在逐个猜测实现符号。本次搜索没有执行。"
+                    f"请改用 code.find_symbol 按符号名定位定义（只匹配符号定义，"
+                    f"不匹配调用点和注释；同名符号可用 Class.method 限定名），"
+                    f"拿到 path 后直接用 code.read_symbol 读符号体；"
+                    f"确认没有该符号时，再用 workspace.read_file 打开已定位的文件。"
+                )
+            return (
+                f"你已经连续多次用符号名（如 '{repeated.get('query')}'）搜索代码，"
+                f"看起来在逐个猜测实现符号。与其继续穷举符号名，不如用 read_file "
+                f"直接打开已定位到的相关文件查看完整内容，效率更高。本次搜索没有执行。"
+            )
+        return (
+            "刚才请求的工具和参数与此前完全相同，本次没有执行。"
+            "请更换检索/分析路径，或基于已有结果回答。"
         )
 
     def _repeated_tool_call(
@@ -1549,7 +1597,14 @@ class ChatAgent(BaseAgent):
             "kynflow_search_evidence。\n\n"
             "硬性规则：如果用户询问这个项目/仓库做什么、技术栈、架构、启动方式、依赖或源码行为，"
             "回答前必须检查工作区文件。优先读取 README、package 或 manifest 文件；如果工作区文件不可用，要明确说明。\n\n"
-            "涉及源码的问题，优先使用 workspace.search_code、workspace.read_file 或 workspace.list_files。"
+            "涉及源码的问题，按「先定位符号、再读符号体、最后整文件」的顺序选工具："
+            "已知函数/类/方法名时先用 code.find_symbol 跨文件定位定义（默认精确匹配，可加 parent 限定名）；"
+            "要看某个文件的结构时用 code.outline 拿符号地图（结果按页返回，next_offset 不为 null 时用 offset 续读）；"
+            "定位到符号后优先用 code.read_symbol 按符号体读取（按 tree-sitter 行号切片，比整文件读省大量 token）；"
+            "PR 审查先用 code.pr_changed_symbols 列出变更文件里的符号，再逐个 read_symbol。"
+            "符号表只收录解析出的定义、不含注释与调用点，所以自然语言描述的功能问题、"
+            "以及工具返回「未索引 / 没有符号」时，退回 workspace.search_code、workspace.list_files、"
+            "workspace.read_file。"
             "涉及已索引的仓库历史和上传知识，使用 rag.search_similar_documents 或 kynflow_search_evidence。\n\n"
             "混合 RAG 约定：服务端上下文中的 [Related Evidence] 是根据原始问题完成的调用前检索。"
             "如果这些证据不足、互相冲突，或问题包含多个子问题，请改写为更具体的 query 调用 "
@@ -1990,10 +2045,10 @@ class ChatAgent(BaseAgent):
             "workspace.list_files": "列出所选仓库本地 checkout 下的文件。只读，用于探索源码树。",
             "workspace.read_file": "从所选仓库 checkout 中读取文本文件，可指定 start_line 和 line_count。只读。",
             "workspace.search_code": "在所选仓库 checkout 中搜索代码或文档文本。只读。",
-            "code.read_symbol": "按符号名直接读取单个函数/类/方法的完整函数体（基于 tree-sitter 符号表定位行号）。先用 code.outline 或 code.find_symbol 拿到符号名，再用本工具定向读取，避免整文件盲读。只读。",
-            "code.outline": "返回一个文件的符号地图（每个符号的 name/kind/起止行号）。用于快速了解文件结构，再用 code.read_symbol 定向读取具体符号。只读。",
-            "code.find_symbol": "跨文件按符号名查找定义位置（返回列表，含 path/kind/起止行号）。默认精确匹配；用 match=prefix 或 match=contains 可做前缀/子串模糊搜索。只命中 tree-sitter 解析出的符号定义，不含注释、文档或调用点。只读。",
-            "code.pr_changed_symbols": "列出某个 PR 变更文件内的符号清单（touched-file 近似：变更文件里的所有符号，非精确增删改集）。配合 code.read_symbol 只读变更符号体，替代读整份 diff。只读。",
+            "code.read_symbol": "按符号名直接读取单个函数/类/方法的完整函数体（基于 tree-sitter 符号表定位行号）。先用 code.outline 或 code.find_symbol 拿到符号名，再用本工具定向读取，避免整文件盲读。同名符号用 Class.method 限定名或 kind 消歧。只读。",
+            "code.outline": "返回一个文件的符号地图（每个符号的 name/kind/起止行号，方法带 parent 与 qualified）。用于快速了解文件结构，再用 code.read_symbol 定向读取具体符号。结果按页返回：返回体里有 total_symbols / returned / next_offset，next_offset 不为 null 时说明还有符号未返回，用 offset=next_offset 续读。只读。",
+            "code.find_symbol": "跨文件按符号名查找定义位置（返回 symbols 列表，含 path/kind/起止行号/限定名）。默认精确匹配（支持 Class.method）；用 match=prefix 或 match=contains 可做前缀/子串模糊搜索。单次最多返回 20 条，truncated 为 true 时结果不完整，请用更精确的名字缩小范围。只命中解析出的符号定义，不含注释、文档或调用点。只读。",
+            "code.pr_changed_symbols": "列出某个 PR 变更文件内的符号清单（touched-file 近似：变更文件里的所有符号，非精确增删改集）。单次最多 40 条，超出时会提示结果不完整。配合 code.read_symbol 只读变更符号体，替代读整份 diff。只读。",
             "repo_health.generate_summary": "总结当前仓库健康状态。",
             "rag.search_similar_documents": "搜索项目历史与非结构化知识，包括 Issue 描述、PR 说明与 Review 讨论、失败 CI 日志、项目文档、上传知识和已批准的长期记忆。可传入改写后的 query，并用不同 query 连续调用以补查和交叉验证。源码优先使用 workspace 工具，团队成员和实时状态使用对应结构化工具。",
             "issue_agent.analyze_issue": "分析最新同步的 Issue。",
@@ -2275,12 +2330,10 @@ class ChatAgent(BaseAgent):
         omitted = 0
         for item in reversed(raw_observations):
             tool_name = str(item.get("tool_name") or "")
-            # 读文件结果是「答案原材料」，不能随观测条数被均分预算摊薄到只剩几十
-            # token——否则模型看不到已读内容，会反复重读同一文件把步数耗光。
-            # 这里给读文件一个固定的 4000 上限（约 200+ 行代码），让模型一次
-            # 读文件能看更多，从根源减少「分页反复读」；其余工具仍按均分预算压缩。
             item_budget = (
-                4000 if tool_name == "workspace.read_file" else per_item_budget
+                _FIXED_TOOL_BUDGET_TOKENS
+                if tool_name in _FIXED_BUDGET_TOOLS
+                else per_item_budget
             )
             next_item = dict(item)
             observation = next_item.get("observation")
@@ -2293,14 +2346,14 @@ class ChatAgent(BaseAgent):
                     or ""
                 )
                 if preview:
-                    next_observation["answer_preview"] = clip_to_token_budget(
+                    next_observation["answer_preview"] = _clip_with_notice(
                         preview, item_budget
                     )
                     next_observation.pop("answer", None)
                     next_observation.pop("content", None)
                 next_item["observation"] = next_observation
             else:
-                next_item["observation"] = clip_to_token_budget(
+                next_item["observation"] = _clip_with_notice(
                     str(observation or ""), item_budget
                 )
 

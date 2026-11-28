@@ -79,6 +79,11 @@ COMPACTABLE_TOOL_HINTS = (
     "workspace.read_file",
     "workspace.search_code",
     "workspace.list_files",
+    # 符号类工具的结果同样可以从符号表重新查，属于可再生结果。
+    "code.read_symbol",
+    "code.outline",
+    "code.find_symbol",
+    "code.pr_changed_symbols",
     "rag.search_similar_documents",
     "kynflow_search_evidence",
     "repo_health.generate_summary",

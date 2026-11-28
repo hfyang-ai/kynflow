@@ -1,3 +1,4 @@
+import json
 import os
 from datetime import UTC, datetime
 
@@ -55,7 +56,7 @@ def _ctx(db, repo):
     return ToolContext(repo=repo, conversation=None, db=db, mcp_client=None)
 
 
-def _add_symbol(db, repo, *, path, name, kind="function", start, end, pr_id=None, pr_number=None):
+def _add_symbol(db, repo, *, path, name, kind="function", start, end, pr_id=None, pr_number=None, meta=None):
     db.add(
         CodeSymbol(
             repo_id=repo.id,
@@ -69,6 +70,7 @@ def _add_symbol(db, repo, *, path, name, kind="function", start, end, pr_id=None
             commit_sha="abc123",
             pr_id=pr_id,
             pr_number=pr_number,
+            meta=meta or {},
         )
     )
     db.flush()
@@ -116,6 +118,64 @@ async def test_read_symbol_same_name_lists_candidates(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_read_symbol_qualified_name_disambiguates_same_leaf(tmp_path) -> None:
+    db = _db_session()
+    repo, _ = _repo_with_checkout(db, tmp_path)
+    _add_symbol(
+        db, repo, path="service.py", name="run", kind="function", start=3, end=4,
+        meta={"parent": "A"},
+    )
+    _add_symbol(
+        db, repo, path="service.py", name="run", kind="function", start=6, end=7,
+        meta={"parent": "B"},
+    )
+
+    result = await read_symbol_tool(
+        _ctx(db, repo), {"path": "service.py", "name": "B.run"}, {}
+    )
+
+    assert "6: def other():" in result["answer"]
+    assert result["read_range"]["start_line"] == 6
+    assert "符号 run[function]" in result["answer"]
+
+
+@pytest.mark.asyncio
+async def test_read_symbol_ambiguity_message_offers_qualified_names(tmp_path) -> None:
+    db = _db_session()
+    repo, _ = _repo_with_checkout(db, tmp_path)
+    _add_symbol(
+        db, repo, path="service.py", name="run", start=3, end=4, meta={"parent": "A"}
+    )
+    _add_symbol(
+        db, repo, path="service.py", name="run", start=6, end=7, meta={"parent": "B"}
+    )
+
+    result = await read_symbol_tool(
+        _ctx(db, repo), {"path": "service.py", "name": "run"}, {}
+    )
+
+    assert "A.run" in result["answer"]
+    assert "B.run" in result["answer"]
+    assert '"qualified": "A.run"' in result["answer"]
+
+
+@pytest.mark.asyncio
+async def test_read_symbol_unknown_parent_reports_missing(tmp_path) -> None:
+    db = _db_session()
+    repo, _ = _repo_with_checkout(db, tmp_path)
+    _add_symbol(
+        db, repo, path="service.py", name="run", start=3, end=4, meta={"parent": "A"}
+    )
+
+    result = await read_symbol_tool(
+        _ctx(db, repo), {"path": "service.py", "name": "Z.run"}, {}
+    )
+
+    assert "未在 service.py 找到名为「Z.run」的符号定义" in result["answer"]
+    assert "read_range" not in result
+
+
+@pytest.mark.asyncio
 async def test_read_symbol_missing_symbol_guides_outline(tmp_path) -> None:
     db = _db_session()
     repo, _ = _repo_with_checkout(db, tmp_path)
@@ -141,6 +201,118 @@ async def test_outline_returns_symbol_map(tmp_path) -> None:
     assert '"name": "handler"' in result["answer"]
     assert '"name": "other"' in result["answer"]
     assert '"start": 3' in result["answer"]
+
+
+@pytest.mark.asyncio
+async def test_outline_paginates_large_symbol_maps(tmp_path) -> None:
+    """outline 必须分页：整份 JSON 一旦被投影层裁剪就是非法 JSON。"""
+    db = _db_session()
+    repo, _ = _repo_with_checkout(db, tmp_path)
+    for index in range(5):
+        _add_symbol(
+            db, repo, path="service.py", name=f"fn{index}", start=index * 2 + 1,
+            end=index * 2 + 2,
+        )
+
+    first = await outline_tool(_ctx(db, repo), {"path": "service.py", "limit": 2}, {})
+    payload = json.loads(first["answer"])
+    assert payload["total_symbols"] == 5
+    assert payload["returned"] == 2
+    assert payload["next_offset"] == 2
+    assert [symbol["name"] for symbol in payload["symbols"]] == ["fn0", "fn1"]
+    assert "offset=2" in payload["hint"]
+
+    tail = await outline_tool(
+        _ctx(db, repo), {"path": "service.py", "offset": 4, "limit": 2}, {}
+    )
+    payload = json.loads(tail["answer"])
+    assert payload["returned"] == 1
+    assert payload["next_offset"] is None
+    assert "hint" not in payload
+
+
+@pytest.mark.asyncio
+async def test_outline_clamps_oversized_limit(tmp_path) -> None:
+    """limit 传 200 也只给一页：否则整份 JSON 会再次超出观测预算。"""
+    db = _db_session()
+    repo, _ = _repo_with_checkout(db, tmp_path)
+    for index in range(45):
+        _add_symbol(
+            db, repo, path="service.py", name=f"fn{index:02d}",
+            start=index * 2 + 1, end=index * 2 + 2,
+        )
+
+    result = await outline_tool(
+        _ctx(db, repo), {"path": "service.py", "limit": 200}, {}
+    )
+
+    payload = json.loads(result["answer"])
+    assert payload["returned"] == 40
+    assert payload["total_symbols"] == 45
+    assert payload["next_offset"] == 40
+
+
+@pytest.mark.asyncio
+async def test_outline_offset_beyond_total_is_explained(tmp_path) -> None:
+    db = _db_session()
+    repo, _ = _repo_with_checkout(db, tmp_path)
+    _add_symbol(db, repo, path="service.py", name="handler", start=3, end=4)
+
+    result = await outline_tool(
+        _ctx(db, repo), {"path": "service.py", "offset": 99}, {}
+    )
+
+    payload = json.loads(result["answer"])
+    assert payload["returned"] == 0
+    assert payload["next_offset"] is None
+    assert "offset=0" in payload["hint"]
+
+
+@pytest.mark.asyncio
+async def test_find_symbol_truncates_large_result_sets(tmp_path) -> None:
+    """同名符号过多时不能把整份清单塞给模型，必须标记 truncated。"""
+    db = _db_session()
+    repo, _ = _repo_with_checkout(db, tmp_path)
+    for index in range(25):
+        _add_symbol(db, repo, path=f"m{index:02d}.py", name="run", start=1, end=2)
+
+    result = await find_symbol_tool(_ctx(db, repo), {"name": "run", "limit": 100}, {})
+
+    payload = json.loads(result["answer"])
+    assert payload["truncated"] is True
+    assert payload["total_returned"] == 20
+    assert len(payload["symbols"]) == 20
+    assert "上限 20 条" in payload["hint"]
+
+
+@pytest.mark.asyncio
+async def test_find_symbol_respects_small_explicit_limit(tmp_path) -> None:
+    """limit=5 时必须只返回 5 条：探测用的「多取一条」不能漏给模型。"""
+    db = _db_session()
+    repo, _ = _repo_with_checkout(db, tmp_path)
+    for index in range(8):
+        _add_symbol(db, repo, path=f"m{index:02d}.py", name="run", start=1, end=2)
+
+    result = await find_symbol_tool(_ctx(db, repo), {"name": "run", "limit": 5}, {})
+
+    payload = json.loads(result["answer"])
+    assert len(payload["symbols"]) == 5
+    assert payload["truncated"] is True
+    assert "上限 5 条" in payload["hint"]
+    assert "调大 limit" in payload["hint"]
+
+
+@pytest.mark.asyncio
+async def test_find_symbol_no_truncation_marks_false(tmp_path) -> None:
+    db = _db_session()
+    repo, _ = _repo_with_checkout(db, tmp_path)
+    _add_symbol(db, repo, path="a.py", name="run", start=1, end=2)
+
+    result = await find_symbol_tool(_ctx(db, repo), {"name": "run"}, {})
+
+    payload = json.loads(result["answer"])
+    assert payload["truncated"] is False
+    assert "hint" not in payload
 
 
 @pytest.mark.asyncio
@@ -193,6 +365,29 @@ async def test_find_symbol_exact_does_not_match_substring(tmp_path) -> None:
     assert '"name": "run"' in result["answer"]
     assert "runLoop" not in result["answer"]
     assert len(result["citations"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_find_symbol_qualified_name_filters_by_parent(tmp_path) -> None:
+    db = _db_session()
+    repo, _ = _repo_with_checkout(db, tmp_path)
+    _add_symbol(
+        db, repo, path="a.py", name="run", start=2, end=3, meta={"parent": "Alpha"}
+    )
+    _add_symbol(
+        db, repo, path="b.py", name="run", start=5, end=6, meta={"parent": "Beta"}
+    )
+
+    exact = await find_symbol_tool(_ctx(db, repo), {"name": "Beta.run"}, {})
+    assert '"path": "b.py"' in exact["answer"]
+    assert '"path": "a.py"' not in exact["answer"]
+    assert len(exact["citations"]) == 1
+
+    # prefix/contains 不做限定名拆分，保持字面匹配语义。
+    prefix = await find_symbol_tool(
+        _ctx(db, repo), {"name": "Beta", "match": "prefix"}, {}
+    )
+    assert prefix["answer"].startswith("没有找到")
 
 
 @pytest.mark.asyncio

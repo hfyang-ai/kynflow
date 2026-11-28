@@ -80,11 +80,38 @@ _TS_SYMBOLS = (
     "(class_declaration name: (_) @name) @symbol\n"
     "(interface_declaration name: (_) @name) @symbol\n"
     "(type_alias_declaration name: (_) @name) @symbol\n"
-    "(enum_declaration name: (_) @name) @symbol"
+    "(enum_declaration name: (_) @name) @symbol\n"
+    # 类/对象方法（含 constructor）——此前只抓 class_declaration，方法体全部漏掉。
+    "(method_definition name: (_) @name) @symbol\n"
+    # const foo = () => {} / const foo = function () {}：React 生态最常见的写法。
+    "(lexical_declaration (variable_declarator name: (identifier) @name"
+    " value: (arrow_function))) @symbol\n"
+    "(lexical_declaration (variable_declarator name: (identifier) @name"
+    " value: (function_expression))) @symbol\n"
+    "(variable_declaration (variable_declarator name: (identifier) @name"
+    " value: (arrow_function))) @symbol\n"
+    "(variable_declaration (variable_declarator name: (identifier) @name"
+    " value: (function_expression))) @symbol\n"
+    # class Foo { bar = () => {} } 形式的类字段箭头函数。
+    "(public_field_definition name: (property_identifier) @name"
+    " value: (arrow_function)) @symbol"
 )
 _JS_SYMBOLS = (
     "(function_declaration name: (_) @name) @symbol\n"
-    "(class_declaration name: (_) @name) @symbol"
+    "(class_declaration name: (_) @name) @symbol\n"
+    "(method_definition name: (_) @name) @symbol\n"
+    "(lexical_declaration (variable_declarator name: (identifier) @name"
+    " value: (arrow_function))) @symbol\n"
+    "(lexical_declaration (variable_declarator name: (identifier) @name"
+    " value: (function_expression))) @symbol\n"
+    "(variable_declaration (variable_declarator name: (identifier) @name"
+    " value: (arrow_function))) @symbol\n"
+    "(variable_declaration (variable_declarator name: (identifier) @name"
+    " value: (function_expression))) @symbol\n"
+    # JS 的类字段节点是 field_definition，且名字字段叫 property（不是 name），
+    # 与 TS 的 public_field_definition 不同，写错会让整条 query 编译失败。
+    "(field_definition property: (property_identifier) @name"
+    " value: (arrow_function)) @symbol"
 )
 # C/C++ function names live inside the function_declarator's declarator (no name
 # field on function_definition), so they are captured via an explicit path.
@@ -186,13 +213,21 @@ _PS_CALLS = "(command command_name: (command_name) @fn)"
 
 # --- kind maps --------------------------------------------------------------
 
-_PY_KINDS = {"function_definition": "def", "class_definition": "class"}
+# Python 的 function_definition 与 TS 的 function_declaration 统一成 "function"，
+# 避免模型/调用方传入 kind="function" 时过滤不到 Python 符号（历史值是 "def"）。
+_PY_KINDS = {"function_definition": "function", "class_definition": "class"}
 _TS_KINDS = {
     "function_declaration": "function",
     "class_declaration": "class",
     "interface_declaration": "interface",
     "type_alias_declaration": "type",
     "enum_declaration": "enum",
+    "method_definition": "method",
+    "lexical_declaration": "function",
+    "variable_declaration": "function",
+    "public_field_definition": "function",
+    # JS 的类字段节点类型（TS 叫 public_field_definition）。
+    "field_definition": "function",
 }
 _C_KINDS = {
     "function_definition": "function",
@@ -287,6 +322,47 @@ def _compile(grammar: _Grammar, query: str) -> Query:
     return Query(grammar.language, query)
 
 
+# 类级容器节点：向上回溯时用它们的 name 字段构造 ``Class.method`` 限定名。
+# 覆盖 Python class、TS/JS class 与 interface、C++/C struct、C#、PHP trait、
+# Ruby module、Scala object、namespace 等；不含 function，避免把闭包当成父级。
+_PARENT_CONTAINER_TYPES = frozenset(
+    {
+        "class_definition",
+        "class_declaration",
+        "class_specifier",
+        "class_statement",
+        # Ruby 的 class 节点就叫 class。
+        "class",
+        "interface_declaration",
+        "trait_declaration",
+        "trait_definition",
+        "struct_specifier",
+        "struct_declaration",
+        "record_declaration",
+        "object_definition",
+        "namespace_definition",
+        "namespace_declaration",
+        "module",
+    }
+)
+
+
+def _container_name(node) -> str | None:
+    """最近一层类级容器的名字；顶层符号返回 None。
+
+    Python 的根节点类型恰好也叫 ``module`` 且没有 name 字段，所以取不到名字时
+    继续向上，而不是直接返回 None 之前的层级。
+    """
+    parent = node.parent
+    while parent is not None:
+        if parent.type in _PARENT_CONTAINER_TYPES:
+            name_node = parent.child_by_field_name("name")
+            if name_node is not None:
+                return name_node.text.decode()
+        parent = parent.parent
+    return None
+
+
 class TreeSitterParser:
     """Tree-sitter backend implementing :class:`CodeParser`."""
 
@@ -324,6 +400,7 @@ class TreeSitterParser:
                     language=grammar.label,
                     start_line=symbol_node.start_point[0] + 1,
                     end_line=symbol_node.end_point[0] + 1,
+                    parent=_container_name(symbol_node),
                 )
             )
         return result
