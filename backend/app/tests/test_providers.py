@@ -298,7 +298,7 @@ def _webhook_client() -> TestClient:
 
 def test_gitlab_webhook_schedules_sync(monkeypatch) -> None:
     scheduled: list[str] = []
-    monkeypatch.setattr(webhooks, "_secret", lambda: None)
+    monkeypatch.setattr(webhooks, "_secret", lambda: "test-secret")
 
     class FakeRepo:
         id = "repo-1"
@@ -311,7 +311,7 @@ def test_gitlab_webhook_schedules_sync(monkeypatch) -> None:
     response = _webhook_client().post(
         "/api/webhooks/gitlab",
         json={"project": {"path_with_namespace": "group/proj"}},
-        headers={"X-Gitlab-Event": "Push Hook"},
+        headers={"X-Gitlab-Event": "Push Hook", "X-Gitlab-Token": "test-secret"},
     )
     assert response.status_code == 200
     assert response.json()["action"] == "sync_scheduled"
@@ -328,9 +328,46 @@ def test_gitlab_webhook_rejects_bad_token(monkeypatch) -> None:
     assert response.status_code == 401
 
 
+def test_webhook_without_secret_returns_503(monkeypatch) -> None:
+    monkeypatch.setattr(webhooks, "_secret", lambda: None)
+    response = _webhook_client().post("/api/webhooks/gitlab", json={})
+    assert response.status_code == 503
+
+
+def test_github_webhook_verifies_signature(monkeypatch) -> None:
+    import hashlib
+    import hmac
+
+    secret = "s3cret"
+    body = b'{"repository": {"full_name": "owner/repo"}}'
+    signature = "sha256=" + hmac.new(
+        secret.encode(), body, hashlib.sha256
+    ).hexdigest()
+
+    monkeypatch.setattr(webhooks, "_secret", lambda: secret)
+
+    class FakeRepo:
+        id = "repo-3"
+
+    monkeypatch.setattr(webhooks, "find_repo_by_full_name", lambda fn: FakeRepo())
+    monkeypatch.setattr(webhooks, "_schedule_sync", lambda repo, bg: None)
+
+    response = _webhook_client().post(
+        "/api/webhooks/github",
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "X-GitHub-Event": "push",
+            "X-Hub-Signature-256": signature,
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["action"] == "sync_scheduled"
+
+
 def test_gitee_webhook_uses_repository_full_name(monkeypatch) -> None:
     scheduled: list[str] = []
-    monkeypatch.setattr(webhooks, "_secret", lambda: None)
+    monkeypatch.setattr(webhooks, "_secret", lambda: "test-secret")
 
     class FakeRepo:
         id = "repo-2"
@@ -343,7 +380,7 @@ def test_gitee_webhook_uses_repository_full_name(monkeypatch) -> None:
     response = _webhook_client().post(
         "/api/webhooks/gitee",
         json={"repository": {"full_name": "owner/repo"}},
-        headers={"X-Gitee-Event": "Merge Request Hook"},
+        headers={"X-Gitee-Event": "Merge Request Hook", "X-Gitee-Token": "test-secret"},
     )
     assert response.status_code == 200
     assert response.json()["action"] == "sync_scheduled"

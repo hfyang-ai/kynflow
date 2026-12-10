@@ -29,15 +29,23 @@ def _secret() -> str | None:
     return settings.github_webhook_secret
 
 
+def _require_secret() -> str:
+    """webhook 的 secret 是校验请求来源的唯一凭据。"""
+    secret = _secret()
+    if not secret:
+        raise HTTPException(
+            status_code=503,
+            detail="webhook secret 未配置，无法安全校验请求来源",
+        )
+    return secret
+
+
 def verify_signature(body: bytes, signature: str | None) -> None:
     """GitHub：HMAC-SHA256 签名校验。"""
-    if not _secret():
-        return
+    secret = _require_secret()
     if not signature or not signature.startswith("sha256="):
         raise HTTPException(status_code=401, detail="缺少 GitHub webhook 签名")
-    expected = hmac.new(
-        _secret().encode("utf-8"), body, hashlib.sha256
-    ).hexdigest()
+    expected = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
     actual = signature.removeprefix("sha256=")
     if not hmac.compare_digest(expected, actual):
         raise HTTPException(status_code=401, detail="GitHub webhook 签名无效")
@@ -45,9 +53,8 @@ def verify_signature(body: bytes, signature: str | None) -> None:
 
 def verify_plain_token(token_header: str | None) -> None:
     """GitLab / Gitee：secret 直接作为 token 比对（非 HMAC）。"""
-    if not _secret():
-        return
-    if not token_header or not hmac.compare_digest(token_header, _secret()):
+    secret = _require_secret()
+    if not token_header or not hmac.compare_digest(token_header, secret):
         raise HTTPException(status_code=401, detail="webhook token 无效")
 
 
