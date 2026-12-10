@@ -14,14 +14,16 @@
 import asyncio
 from typing import Literal
 
+from app.core.runtime_state import get_runtime_state
 from app.services.llm.client import LLMClient
 
 InterjectionKind = Literal["cancel", "queue", "redirect"]
 
 # redirect 注入槽：每个活跃 run 一个队列，跨 HTTP 请求把插话传给正在运行的 agent loop。
 # _run_goals[run_key] 记录该 run 的任务描述，供分类器判断插话与当前任务的关系。
-_redirect_queues: dict[str, asyncio.Queue[str]] = {}
-_run_goals: dict[str, str] = {}
+# 容器统一托管在 runtime_state store 中，这里绑定其引用（见 app.core.runtime_state）。
+_redirect_queues = get_runtime_state().redirect_queues
+_run_goals = get_runtime_state().run_goals
 
 _CLASSIFY_SYSTEM_PROMPT = (
     "你是对话语义分类器。用户在某个任务执行过程中「插话」，你需要判断这句插话属于哪一类。"

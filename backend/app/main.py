@@ -1,4 +1,5 @@
 import asyncio
+import logging
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -32,6 +33,23 @@ from app.db.models import Base
 from app.db.session import engine
 from app.services.rag.vector_store import MilvusUnavailableError
 from app.services.scheduler import periodic_repo_sync_loop
+
+logger = logging.getLogger(__name__)
+
+
+def _guard_single_worker() -> None:
+    """多 worker 下进程内运行状态会断裂，生产环境拒绝启动，开发环境明确告警。"""
+    if settings.web_workers <= 1:
+        return
+    message = (
+        f"检测到多 worker 部署（web_workers={settings.web_workers}），但任务停止/插话/后台同步"
+        "仍使用进程内运行状态，无法跨 worker 共享，会导致 stop/插话失效、后台同步重复执行。"
+    )
+    if settings.app_env.lower() == "production":
+        raise RuntimeError(
+            message + " 生产环境请使用单 worker，或将运行状态迁移到共享存储（如 Redis）。"
+        )
+    logger.warning(message)
 
 
 def _cors_origins() -> list[str]:
@@ -101,6 +119,7 @@ def create_app() -> FastAPI:
 
     @app.on_event("startup")
     async def create_demo_tables() -> None:
+        _guard_single_worker()
         Base.metadata.create_all(bind=engine)
         inspector = inspect(engine)
         if "users" in inspector.get_table_names():

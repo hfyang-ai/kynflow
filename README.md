@@ -101,6 +101,11 @@ npm run dev
 - API 文档：http://localhost:8000/docs
 - 前端：http://localhost:3000
 
+## 部署约束
+
+- **单 worker**：任务停止、插话、后台同步依赖进程内运行状态，无法跨进程共享。默认 `WEB_WORKERS=1`；若设置为 `>1`，开发环境会打印明确告警，生产环境会拒绝启动。要横向扩容，需先把这些运行状态迁移到共享存储（如 Redis），再放开多 worker。
+- **本地路径白名单**：连接本地仓库 / 克隆目标目录必须落在 `ALLOWED_LOCAL_ROOTS`（逗号分隔的根目录）内；未配置时仅允许项目数据目录 `REPO_CHECKOUT_DIR`（默认 `.data/repos`），防止任意绝对路径读取宿主机文件。
+
 ## 仓库同步范围与状态
 
 仓库页的手动同步默认读取 Issue、PR、CI，以及 PR 文件、Review 评论、Job 的全部分页。`POST /api/repos/{repo_id}/sync` 的 `limit` 表示每类主记录的总数上限；省略或传 `null` 时读取全部分页，达到上限且还有后续记录则标记为 `partial`。首次接入默认只取少量记录；定时同步默认读取全部分页，也可通过 `AUTO_SYNC_LIMIT` 设置总数上限。所有同步都会报告实际覆盖范围。

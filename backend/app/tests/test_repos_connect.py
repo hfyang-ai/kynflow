@@ -7,6 +7,7 @@ from app.api.routes.repos import (
     _infer_provider,
     _parse_git_remote_url,
 )
+from app.core.config import settings
 from app.schemas.repos import RepoConnectRequest
 
 
@@ -38,7 +39,8 @@ def test_infer_provider_for_custom_remote_host() -> None:
     assert _infer_provider("github", "github.com") == "github"
 
 
-def test_clone_target_from_parent_rejects_occupied_directory(tmp_path) -> None:
+def test_clone_target_from_parent_rejects_occupied_directory(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(settings, "allowed_local_roots", str(tmp_path))
     target = tmp_path / "codex"
     target.mkdir()
     (target / "README.md").write_text("# occupied\n", encoding="utf-8")

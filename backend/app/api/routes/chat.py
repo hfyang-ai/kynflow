@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
+from app.core.runtime_state import get_runtime_state
 from app.db.models import (
     AgentRun,
     AgentTaskRun,
@@ -60,8 +61,10 @@ router = APIRouter()
 # _active_stops[run_key] = stop_event；_conversation_runs[conversation_id] = {run_key, ...}
 # 作为反向索引，供 stop 端点定位该会话下所有活跃流。stop 端点 set event 后，生成器在
 # 下一个检查点主动终止（不依赖 HTTP 断连传播，反代缓冲下也有效）。
-_active_stops: dict[str, asyncio.Event] = {}
-_conversation_runs: dict[str, set[str]] = {}
+# 状态容器统一托管在 runtime_state store 中（见 app.core.runtime_state），这里绑定其引用，
+# 保留模块级名字以兼容既有调用点与测试。
+_active_stops = get_runtime_state().active_stops
+_conversation_runs = get_runtime_state().conversation_runs
 
 
 def _register_stream(

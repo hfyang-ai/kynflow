@@ -91,6 +91,9 @@ class Settings(BaseSettings):
     prompt_cache_retention: str | None = None
     repo_checkout_dir: str = ".data/repos"
     upload_dir: str = ".data/uploads"
+    # 本地路径白名单根目录（逗号分隔）。连接本地仓库 / 克隆目标目录必须落在
+    # 某个根目录内，防止任意绝对路径读取宿主机文件。为空时回退到 repo_checkout_dir。
+    allowed_local_roots: str = ""
     code_parser: Literal["tree_sitter", "regex"] = "tree_sitter"
 
     token_encryption_key: str = "change-me-in-local-dev"
@@ -101,6 +104,9 @@ class Settings(BaseSettings):
     auto_sync_enabled: bool = True
     auto_sync_interval_seconds: int = 300
     auto_sync_limit: int | None = None
+    # 多 worker 部署约束：默认单 worker。进程内运行状态（任务停止/插话/后台同步）
+    # 无法跨进程共享；多 worker 且未迁移到共享存储时会拒绝启动（生产）或告警（开发）。
+    web_workers: int = 1
 
     model_config = SettingsConfigDict(
         env_file=("../.env", ".env"), env_file_encoding="utf-8", extra="ignore"

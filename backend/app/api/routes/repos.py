@@ -45,7 +45,7 @@ from app.db.models import (
     WorkflowRun,
     Workspace,
 )
-from app.db.session import get_db
+from app.db.session import get_db, run_in_db
 from app.schemas.repos import (
     RepoConnectRequest,
     RepoConnectResponse,
@@ -82,6 +82,26 @@ def _clean_text(value: str | None) -> str | None:
     return cleaned or None
 
 
+def _allowed_local_roots() -> list[Path]:
+    """本地路径白名单根目录。未配置 allowed_local_roots 时仅允许项目数据目录。"""
+    raw = (settings.allowed_local_roots or "").strip()
+    if raw:
+        return [
+            Path(item).expanduser().resolve()
+            for item in raw.split(",")
+            if item.strip()
+        ]
+    return [Path(settings.repo_checkout_dir).expanduser().resolve()]
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
 def _resolve_user_path(raw_path: str, field_name: str) -> Path:
     cleaned = raw_path.strip().strip('"').strip("'")
     if not cleaned:
@@ -90,7 +110,18 @@ def _resolve_user_path(raw_path: str, field_name: str) -> Path:
     path = Path(expanded)
     if not path.is_absolute():
         path = Path.cwd() / path
-    return path.resolve()
+    resolved = path.resolve()
+    roots = _allowed_local_roots()
+    if not any(_is_within(resolved, root) for root in roots):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{field_name} 指向的路径不在允许范围内：{resolved}。"
+                "请将其置于 allowed_local_roots 白名单内"
+                f"（默认仅允许项目数据目录 {settings.repo_checkout_dir}）。"
+            ),
+        )
+    return resolved
 
 
 def _git_output(args: list[str], cwd: Path) -> str:
@@ -454,8 +485,8 @@ async def select_repo(repo_id: UUID, db: Session = Depends(get_db)) -> dict:
     return {"repo_id": str(repo.id), "full_name": repo.full_name, "selected": True}
 
 
-@router.delete("/{repo_id}")
-async def delete_repo(repo_id: UUID, db: Session = Depends(get_db)) -> dict:
+def _delete_repo_db(db: Session, repo_id: UUID) -> list[Path]:
+    """在线程内删除仓库及其级联数据，返回需要清理的本地文件路径。"""
     repo = db.get(Repository, repo_id)
     if repo is None:
         raise HTTPException(status_code=404, detail="未找到仓库")
@@ -656,8 +687,14 @@ async def delete_repo(repo_id: UUID, db: Session = Depends(get_db)) -> dict:
             workspace.repo_ids = next_repo_ids
     db.delete(repo)
     db.commit()
+    return stored_paths
 
-    milvus_deleted = delete_milvus_documents(repo_id=repo.id, strict=False)
+
+@router.delete("/{repo_id}")
+async def delete_repo(repo_id: UUID) -> dict:
+    stored_paths = await run_in_db(_delete_repo_db, repo_id)
+
+    milvus_deleted = delete_milvus_documents(repo_id=repo_id, strict=False)
     removed_files = 0
     file_cleanup_errors: list[str] = []
     for path in stored_paths:

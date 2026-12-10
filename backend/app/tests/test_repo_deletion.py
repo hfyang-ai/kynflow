@@ -37,10 +37,7 @@ def _db_session():
     return sessionmaker(bind=engine)()
 
 
-@pytest.mark.asyncio
-async def test_delete_repo_removes_all_conversation_and_workflow_dependencies(
-    monkeypatch,
-) -> None:
+def test_delete_repo_removes_all_conversation_and_workflow_dependencies() -> None:
     db = _db_session()
     repo = Repository(
         owner="kynflow",
@@ -126,21 +123,9 @@ async def test_delete_repo_removes_all_conversation_and_workflow_dependencies(
     )
     db.commit()
 
-    vector_calls = []
+    stored_paths = repo_routes._delete_repo_db(db, repo.id)
 
-    def fake_delete_milvus_documents(**kwargs):
-        vector_calls.append(kwargs)
-        return True
-
-    monkeypatch.setattr(
-        repo_routes, "delete_milvus_documents", fake_delete_milvus_documents
-    )
-
-    result = await repo_routes.delete_repo(repo.id, db)
-
-    assert result["deleted"] is True
-    assert result["cleanup"]["milvus_deleted"] is True
-    assert vector_calls == [{"repo_id": repo.id, "strict": False}]
+    assert stored_paths == []
     assert db.get(Repository, repo.id) is None
     assert db.query(Conversation).count() == 0
     assert db.query(ChatSession).count() == 0
@@ -154,3 +139,38 @@ async def test_delete_repo_removes_all_conversation_and_workflow_dependencies(
     assert db.query(KnowledgeGraphEdge).count() == 0
     assert db.query(ProjectIndexState).count() == 0
     assert db.get(Workspace, workspace.id).repo_ids == []
+
+
+@pytest.mark.asyncio
+async def test_delete_repo_runs_in_db_and_cleans_milvus(monkeypatch, tmp_path) -> None:
+    captured: dict = {}
+
+    async def fake_run_in_db(func, repo_id):
+        captured["func"] = func
+        captured["repo_id"] = repo_id
+        stored = tmp_path / "stored.txt"
+        stored.write_text("x")
+        return [stored]
+
+    monkeypatch.setattr(repo_routes, "run_in_db", fake_run_in_db)
+
+    vector_calls = []
+
+    def fake_delete_milvus_documents(**kwargs):
+        vector_calls.append(kwargs)
+        return True
+
+    monkeypatch.setattr(
+        repo_routes, "delete_milvus_documents", fake_delete_milvus_documents
+    )
+
+    repo_id = uuid.uuid4()
+    result = await repo_routes.delete_repo(repo_id)
+
+    assert result["deleted"] is True
+    assert result["cleanup"]["milvus_deleted"] is True
+    assert result["cleanup"]["removed_files"] == 1
+    assert result["cleanup"]["file_errors"] == []
+    assert captured["func"] == repo_routes._delete_repo_db
+    assert captured["repo_id"] == repo_id
+    assert vector_calls == [{"repo_id": repo_id, "strict": False}]
