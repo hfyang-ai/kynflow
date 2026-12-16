@@ -20,6 +20,7 @@ read_file 重复读取同一区间。
 ``parent`` 由解析器写入 ``meta["parent"]``，这里在 Python 层过滤，不依赖 JSON 查询。
 """
 
+import asyncio
 import json
 from typing import Any, Literal
 
@@ -289,7 +290,7 @@ async def read_symbol_tool(
         truncated = True
 
     # 新鲜度兜底：符号行号来自同步快照，实时 checkout 可能已有新提交。
-    head = _git_text(["rev-parse", "HEAD"], workspace_root)
+    head = await asyncio.to_thread(_git_text, ["rev-parse", "HEAD"], workspace_root)
     stale = bool(symbol.commit_sha and head and symbol.commit_sha[:7] != head[:7])
 
     header = f"{relative}:{start}-{end}（符号 {symbol.name}[{symbol.kind}]）"

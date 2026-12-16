@@ -1,5 +1,6 @@
 """workspace.search_code 工具：在工作区代码中检索关键词。"""
 
+import asyncio
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -31,8 +32,12 @@ async def search_workspace_code_tool(
     relative_path = params.path
     _workspace_path(workspace_root, relative_path)
     limit = min(max(params.limit, 1), 50)
-    matches = search_checkout_code(
-        workspace_root, query, limit=limit, relative_path=relative_path
+    matches = await asyncio.to_thread(
+        search_checkout_code,
+        workspace_root,
+        query,
+        limit=limit,
+        relative_path=relative_path,
     )
     rows = [item["snippet"] for item in matches]
     citations = [

@@ -11,6 +11,7 @@ from app.services.rag.embeddings import (
 from app.services.rag.vector_store import (
     _clip_utf8,
     _collection_dimensions,
+    _milvus_with_reconnect,
     upsert_milvus_documents,
 )
 
@@ -92,3 +93,45 @@ def test_milvus_upsert_rejects_dimension_fitting_before_connecting(monkeypatch) 
 
     with pytest.raises(ValueError, match="Refusing to truncate or pad"):
         upsert_milvus_documents([document], [[1.0, 0.0]])
+
+
+class _FakeMilvusStore:
+    def __init__(self, fail: bool) -> None:
+        self._fail = fail
+
+    def search(self) -> str:
+        if self._fail:
+            raise RuntimeError("connection lost")
+        return "ok"
+
+
+def test_milvus_with_reconnect_rebuilds_store_and_retries(monkeypatch) -> None:
+    stores = [_FakeMilvusStore(fail=True), _FakeMilvusStore(fail=False)]
+    monkeypatch.setattr(
+        "app.services.rag.vector_store._milvus_store", lambda: stores.pop(0)
+    )
+    reset_calls = {"count": 0}
+    monkeypatch.setattr(
+        "app.services.rag.vector_store.reset_milvus_store_cache",
+        lambda: reset_calls.__setitem__("count", reset_calls["count"] + 1),
+    )
+
+    assert _milvus_with_reconnect(lambda store: store.search()) == "ok"
+    assert reset_calls["count"] == 1
+
+
+def test_milvus_with_reconnect_raises_after_single_retry(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "app.services.rag.vector_store._milvus_store",
+        lambda: _FakeMilvusStore(fail=True),
+    )
+    reset_calls = {"count": 0}
+    monkeypatch.setattr(
+        "app.services.rag.vector_store.reset_milvus_store_cache",
+        lambda: reset_calls.__setitem__("count", reset_calls["count"] + 1),
+    )
+
+    with pytest.raises(RuntimeError, match="connection lost"):
+        _milvus_with_reconnect(lambda store: store.search())
+
+    assert reset_calls["count"] == 1

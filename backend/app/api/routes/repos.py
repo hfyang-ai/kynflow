@@ -1,3 +1,4 @@
+import asyncio
 import os
 import re
 import subprocess
@@ -318,7 +319,9 @@ async def connect_repo(
     remote_info: GitRemoteInfo | None = None
 
     if local_path:
-        checkout_path, remote_info = _inspect_local_repository(local_path)
+        checkout_path, remote_info = await asyncio.to_thread(
+            _inspect_local_repository, local_path
+        )
         owner = remote_info.owner
         repo_name = remote_info.repo
         checkout_mode = "local"

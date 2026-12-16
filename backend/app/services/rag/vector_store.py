@@ -1,6 +1,7 @@
 import json
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
@@ -263,6 +264,22 @@ def reset_milvus_store_cache() -> None:
     _milvus_store.cache_clear()
 
 
+def _milvus_with_reconnect(
+    operation: Callable[[MilvusVectorStore], Any],
+) -> Any:
+    try:
+        return operation(_milvus_store())
+    except MilvusUnavailableError:
+        # store 初始化失败（disabled / 未安装 / 维度不匹配）是配置问题，
+        # 重试无意义，保留原始错误信息（如 "Milvus is disabled"）传播。
+        raise
+    except Exception as exc:
+        # 运行期连接失效（Milvus 重启 / 网络抖动）：重建连接重试一次。
+        logger.warning("Milvus 操作失败，重建连接后重试一次：%s", exc)
+        reset_milvus_store_cache()
+        return operation(_milvus_store())
+
+
 def milvus_runtime_status() -> dict[str, Any]:
     try:
         store = _milvus_store()
@@ -305,9 +322,12 @@ def upsert_milvus_documents(
     eligible_vectors = [item[1] for item in pairs]
     if not eligible_documents:
         return True
-    store = _milvus_store()
     try:
-        store.upsert_documents(eligible_documents, eligible_vectors)
+        _milvus_with_reconnect(
+            lambda store: store.upsert_documents(eligible_documents, eligible_vectors)
+        )
+    except MilvusUnavailableError:
+        raise  # 保留 "Milvus is disabled" 等初始化失败的原文
     except Exception as exc:  # pragma: no cover - 依赖本地基础设施。
         raise MilvusUnavailableError("failed to write documents to Milvus") from exc
     return True
@@ -322,18 +342,18 @@ def delete_milvus_documents(
     strict: bool = True,
 ) -> bool:
     try:
-        store = _milvus_store()
+        _milvus_with_reconnect(
+            lambda store: store.delete_documents(
+                repo_id=repo_id,
+                source_types=source_types,
+                source_id=source_id,
+                document_ids=document_ids,
+            )
+        )
     except MilvusUnavailableError:
         if strict:
             raise
         return False
-    try:
-        store.delete_documents(
-            repo_id=repo_id,
-            source_types=source_types,
-            source_id=source_id,
-            document_ids=document_ids,
-        )
     except Exception as exc:  # pragma: no cover - 依赖本地基础设施。
         if not strict:
             logger.warning("从 Milvus 删除文档失败：%s", exc)
@@ -350,16 +370,22 @@ def search_milvus_documents(
     query_embedding: list[float] | None = None,
     source_types: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    store = _milvus_store()
+    # 先确保 Milvus 可用：disabled 时立即抛原始错误（如 "Milvus is disabled"），
+    # 避免先做无谓的 embed、甚至用 embed 的失败掩盖掉 Milvus 不可用的真实原因。
+    _milvus_store()
     try:
         vector = query_embedding or embed_text(query, settings.embedding_dimensions)
-        return store.search(
-            repo_id=repo_id,
-            query_embedding=vector,
-            source_type=source_type,
-            source_types=source_types,
-            limit=limit,
+        return _milvus_with_reconnect(
+            lambda s: s.search(
+                repo_id=repo_id,
+                query_embedding=vector,
+                source_type=source_type,
+                source_types=source_types,
+                limit=limit,
+            )
         )
+    except MilvusUnavailableError:
+        raise  # 保留 "Milvus is disabled" 等初始化失败的原文
     except Exception as exc:  # pragma: no cover - 依赖本地基础设施。
         raise MilvusUnavailableError("failed to search documents in Milvus") from exc
 
