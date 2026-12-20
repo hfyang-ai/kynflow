@@ -90,6 +90,18 @@ class GitHubClient:
     def __init__(self, token: str | None = None, base_url: str | None = None) -> None:
         self.token = token or settings.github_token
         self.base_url = (base_url or settings.github_api_base_url).rstrip("/")
+        self._client: httpx.AsyncClient | None = None
+
+    def _http(self) -> httpx.AsyncClient:
+        """惰性创建并复用 AsyncClient，避免每个请求新建连接池。"""
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=30, follow_redirects=True)
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -107,12 +119,11 @@ class GitHubClient:
         response.raise_for_status()
 
     async def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-            response = await client.get(
-                f"{self.base_url}{path}", headers=self._headers(), params=params
-            )
-            self._raise_for_status(response)
-            return response.json()
+        response = await self._http().get(
+            f"{self.base_url}{path}", headers=self._headers(), params=params
+        )
+        self._raise_for_status(response)
+        return response.json()
 
     async def get_paginated(
         self,
@@ -131,70 +142,67 @@ class GitHubClient:
         items: list[dict] = []
         visited: set[str] = set()
         pages = 0
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-            while url:
-                if url in visited:
-                    raise ValueError("GitHub pagination returned a repeated next page")
-                # Never forward the repository token to a different API origin.
-                if (
-                    httpx.URL(url).scheme != httpx.URL(self.base_url).scheme
-                    or httpx.URL(url).netloc != httpx.URL(self.base_url).netloc
-                ):
-                    raise ValueError(
-                        "GitHub pagination returned a different API origin"
-                    )
-                visited.add(url)
-                response = await client.get(url, headers=self._headers(), params=query)
-                self._raise_for_status(response)
-                payload = response.json()
-                batch = (
-                    payload.get(item_key)
-                    if item_key and isinstance(payload, dict)
-                    else payload
+        while url:
+            if url in visited:
+                raise ValueError("GitHub pagination returned a repeated next page")
+            # Never forward the repository token to a different API origin.
+            if (
+                httpx.URL(url).scheme != httpx.URL(self.base_url).scheme
+                or httpx.URL(url).netloc != httpx.URL(self.base_url).netloc
+            ):
+                raise ValueError("GitHub pagination returned a different API origin")
+            visited.add(url)
+            response = await self._http().get(url, headers=self._headers(), params=query)
+            self._raise_for_status(response)
+            payload = response.json()
+            batch = (
+                payload.get(item_key)
+                if item_key and isinstance(payload, dict)
+                else payload
+            )
+            if not isinstance(batch, list) or any(
+                not isinstance(item, dict) for item in batch
+            ):
+                raise ValueError("GitHub list response has an unexpected shape")
+            pages += 1
+            accepted = [item for item in batch if include is None or include(item)]
+            next_url = response.links.get("next", {}).get("url")
+            if limit is not None and len(items) + len(accepted) >= limit:
+                remaining = limit - len(items)
+                items.extend(accepted[:remaining])
+                return PaginatedItems(
+                    items,
+                    complete=not next_url and len(accepted) <= remaining,
+                    pages=pages,
                 )
-                if not isinstance(batch, list) or any(
-                    not isinstance(item, dict) for item in batch
-                ):
-                    raise ValueError("GitHub list response has an unexpected shape")
-                pages += 1
-                accepted = [item for item in batch if include is None or include(item)]
-                next_url = response.links.get("next", {}).get("url")
-                if limit is not None and len(items) + len(accepted) >= limit:
-                    remaining = limit - len(items)
-                    items.extend(accepted[:remaining])
-                    return PaginatedItems(
-                        items,
-                        complete=not next_url and len(accepted) <= remaining,
-                        pages=pages,
-                    )
-                items.extend(accepted)
-                url = str(response.url.join(next_url)) if next_url else ""
-                query = None  # The Link URL already contains its pagination parameters.
+            items.extend(accepted)
+            url = str(response.url.join(next_url)) if next_url else ""
+            query = None  # The Link URL already contains its pagination parameters.
         return PaginatedItems(items, complete=True, pages=pages)
 
     async def get_bytes(self, path: str, params: dict[str, Any] | None = None) -> bytes:
-        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
-            response = await client.get(
-                f"{self.base_url}{path}", headers=self._headers(), params=params
-            )
-            self._raise_for_status(response)
-            return response.content
+        response = await self._http().get(
+            f"{self.base_url}{path}",
+            headers=self._headers(),
+            params=params,
+            timeout=60,
+        )
+        self._raise_for_status(response)
+        return response.content
 
     async def post(self, path: str, payload: dict[str, Any]) -> Any:
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-            response = await client.post(
-                f"{self.base_url}{path}", headers=self._headers(), json=payload
-            )
-            self._raise_for_status(response)
-            return response.json()
+        response = await self._http().post(
+            f"{self.base_url}{path}", headers=self._headers(), json=payload
+        )
+        self._raise_for_status(response)
+        return response.json()
 
     async def patch(self, path: str, payload: dict[str, Any]) -> Any:
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-            response = await client.patch(
-                f"{self.base_url}{path}", headers=self._headers(), json=payload
-            )
-            self._raise_for_status(response)
-            return response.json()
+        response = await self._http().patch(
+            f"{self.base_url}{path}", headers=self._headers(), json=payload
+        )
+        self._raise_for_status(response)
+        return response.json()
 
     async def get_repo(self, owner: str, repo: str) -> dict[str, Any]:
         return await self.get(f"/repos/{owner}/{repo}")

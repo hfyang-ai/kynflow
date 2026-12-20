@@ -31,6 +31,9 @@ class GitHubProvider(ProviderClient):
     def __init__(self, token: str | None = None, base_url: str | None = None) -> None:
         self._client = GitHubClient(token, base_url)
 
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
     async def get_repo(self, owner: str, repo: str) -> dict:
         return await self._client.get_repo(owner, repo)
 

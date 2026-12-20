@@ -1,10 +1,10 @@
 import asyncio
 import logging
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import inspect, text
 
 from app.api.routes import (
     action_drafts,
@@ -29,9 +29,15 @@ from app.api.routes import (
 )
 from app.core.config import settings
 from app.core.logging import configure_logging
+from app.db.migrations import apply_column_migrations
 from app.db.models import Base
 from app.db.session import engine
-from app.services.rag.vector_store import MilvusUnavailableError
+from app.services.providers.registry import aclose_provider_cache
+from app.services.rag.vector_store import (
+    MilvusUnavailableError,
+    delete_milvus_documents,
+    milvus_runtime_status,
+)
 from app.services.scheduler import periodic_repo_sync_loop
 
 logger = logging.getLogger(__name__)
@@ -64,8 +70,50 @@ def _cors_origin_regex() -> str | None:
     return r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
 
 
+def _run_startup_db_work() -> None:
+    """同步执行建表 + 列迁移 + 业务初始化（在线程池中运行，避免阻塞事件循环）。"""
+    Base.metadata.create_all(bind=engine)
+    apply_column_migrations(engine)
+    from app.db.session import SessionLocal
+    from app.services.code_analysis import purge_legacy_code_documents
+    from app.services.conversations import backfill_all_default_conversations
+
+    db = SessionLocal()
+    try:
+        backfill_all_default_conversations(db)
+        if purge_legacy_code_documents(db):
+            db.commit()
+    finally:
+        db.close()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    _guard_single_worker()
+    # 同步 DB 迁移 / 初始化丢线程池，避免阻塞事件循环（否则健康检查会超时）。
+    await asyncio.to_thread(_run_startup_db_work)
+    # Milvus 客户端是同步的，同样丢线程池。
+    app.state.rag_vector_status = await asyncio.to_thread(milvus_runtime_status)
+    await asyncio.to_thread(
+        delete_milvus_documents, source_types=["code_file"], strict=False
+    )
+    if settings.auto_sync_enabled:
+        app.state.repo_sync_task = asyncio.create_task(periodic_repo_sync_loop())
+    try:
+        yield
+    finally:
+        task = getattr(app.state, "repo_sync_task", None)
+        if task:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        await aclose_provider_cache()
+
+
 def create_app() -> FastAPI:
-    app = FastAPI(title=settings.app_name, version="0.1.0")
+    app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
 
     @app.exception_handler(MilvusUnavailableError)
     async def milvus_unavailable_handler(
@@ -116,155 +164,6 @@ def create_app() -> FastAPI:
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "app": settings.app_name}
-
-    @app.on_event("startup")
-    async def create_demo_tables() -> None:
-        _guard_single_worker()
-        Base.metadata.create_all(bind=engine)
-        inspector = inspect(engine)
-        if "users" in inspector.get_table_names():
-            columns = {column["name"] for column in inspector.get_columns("users")}
-            if "role" not in columns:
-                with engine.begin() as connection:
-                    connection.execute(
-                        text(
-                            "ALTER TABLE users ADD COLUMN role VARCHAR(80) DEFAULT 'owner'"
-                        )
-                    )
-        if "repositories" in inspector.get_table_names():
-            columns = {
-                column["name"] for column in inspector.get_columns("repositories")
-            }
-            with engine.begin() as connection:
-                if "provider" not in columns:
-                    connection.execute(
-                        text(
-                            "ALTER TABLE repositories ADD COLUMN provider VARCHAR(80) DEFAULT 'github'"
-                        )
-                    )
-                if "api_base_url" not in columns:
-                    connection.execute(
-                        text("ALTER TABLE repositories ADD COLUMN api_base_url TEXT")
-                    )
-                if "clone_url" not in columns:
-                    connection.execute(
-                        text("ALTER TABLE repositories ADD COLUMN clone_url TEXT")
-                    )
-                if "local_path" not in columns:
-                    connection.execute(
-                        text("ALTER TABLE repositories ADD COLUMN local_path TEXT")
-                    )
-                if "checkout_mode" not in columns:
-                    connection.execute(
-                        text(
-                            "ALTER TABLE repositories ADD COLUMN checkout_mode VARCHAR(80) DEFAULT 'managed'"
-                        )
-                    )
-                if "github_token_encrypted" not in columns:
-                    connection.execute(
-                        text(
-                            "ALTER TABLE repositories ADD COLUMN github_token_encrypted TEXT"
-                        )
-                    )
-                if "sync_metadata" not in columns:
-                    connection.execute(
-                        text("ALTER TABLE repositories ADD COLUMN sync_metadata JSON")
-                    )
-        if "workflow_runs" in inspector.get_table_names():
-            columns = {
-                column["name"] for column in inspector.get_columns("workflow_runs")
-            }
-            if "jobs" not in columns:
-                with engine.begin() as connection:
-                    connection.execute(
-                        text("ALTER TABLE workflow_runs ADD COLUMN jobs JSON")
-                    )
-        for table_name in ["code_symbols", "code_relations"]:
-            if table_name in inspector.get_table_names():
-                columns = {
-                    column["name"] for column in inspector.get_columns(table_name)
-                }
-                with engine.begin() as connection:
-                    if "pr_id" not in columns:
-                        connection.execute(
-                            text(f"ALTER TABLE {table_name} ADD COLUMN pr_id UUID")
-                        )
-                    if "pr_number" not in columns:
-                        connection.execute(
-                            text(
-                                f"ALTER TABLE {table_name} ADD COLUMN pr_number INTEGER"
-                            )
-                        )
-        for table_name in [
-            "chat_messages",
-            "chat_sessions",
-            "agent_runs",
-            "evidence_items",
-        ]:
-            if table_name in inspector.get_table_names():
-                columns = {
-                    column["name"] for column in inspector.get_columns(table_name)
-                }
-                if "conversation_id" not in columns:
-                    with engine.begin() as connection:
-                        connection.execute(
-                            text(
-                                f"ALTER TABLE {table_name} ADD COLUMN conversation_id UUID"
-                            )
-                        )
-        for table_name in ["thread_memories", "conversation_memories"]:
-            if table_name in inspector.get_table_names():
-                columns = {
-                    column["name"] for column in inspector.get_columns(table_name)
-                }
-                for column_name in [
-                    "facts",
-                    "tasks",
-                    "user_preferences",
-                    "repo_context",
-                    "citations",
-                ]:
-                    if column_name not in columns:
-                        with engine.begin() as connection:
-                            connection.execute(
-                                text(
-                                    f"ALTER TABLE {table_name} ADD COLUMN {column_name} JSON"
-                                )
-                            )
-        if "documents" in inspector.get_table_names():
-            document_columns = {
-                column["name"] for column in inspector.get_columns("documents")
-            }
-            if "embedding" in document_columns:
-                with engine.begin() as connection:
-                    connection.execute(
-                        text("ALTER TABLE documents DROP COLUMN embedding")
-                    )
-        from app.db.session import SessionLocal
-        from app.services.code_analysis import purge_legacy_code_documents
-        from app.services.conversations import backfill_all_default_conversations
-        from app.services.rag.vector_store import (
-            delete_milvus_documents,
-            milvus_runtime_status,
-        )
-
-        db = SessionLocal()
-        try:
-            backfill_all_default_conversations(db)
-            if purge_legacy_code_documents(db):
-                db.commit()
-        finally:
-            db.close()
-        app.state.rag_vector_status = milvus_runtime_status()
-        delete_milvus_documents(source_types=["code_file"], strict=False)
-        if settings.auto_sync_enabled:
-            app.state.repo_sync_task = asyncio.create_task(periodic_repo_sync_loop())
-
-    @app.on_event("shutdown")
-    async def stop_background_tasks() -> None:
-        task = getattr(app.state, "repo_sync_task", None)
-        if task:
-            task.cancel()
 
     return app
 

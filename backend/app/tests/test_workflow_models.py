@@ -534,6 +534,7 @@ async def test_no_key_uses_explicit_offline_fallback_for_all_three_agents(monkey
 @pytest.mark.parametrize("mode", ["success", "http_error", "bad_json", "truncated"])
 async def test_real_llm_client_http_contract_without_network(monkeypatch, mode):
     monkeypatch.setattr(settings, "llm_api_key", "test-only")
+    monkeypatch.setattr(settings, "llm_retry_base_backoff_seconds", 0.0)
     requests = []
 
     def handle(request):
@@ -559,7 +560,9 @@ async def test_real_llm_client_http_contract_without_network(monkeypatch, mode):
         lambda **kwargs: original(transport=httpx.MockTransport(handle), **kwargs),
     )
     actual = await PlannerAgent(LLMClient()).run({"message": "Review PR"}, context())
-    assert len(requests) == 1
+    # http_error 模式下 503 会触发有限重试（默认 llm_max_retries 次），其余模式单次。
+    expected_calls = 1 + settings.llm_max_retries if mode == "http_error" else 1
+    assert len(requests) == expected_calls
     assert actual["planning"]["mode"] == (
         "llm" if mode == "success" else "rules_fallback"
     )

@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     llm_api_key: str | None = None
     llm_base_url: str = "https://api.deepseek.com"
     llm_model: str = "deepseek-v4-pro"
+    # LLM 调用对瞬时错误（429/5xx/网络超时）做有限次退避重试，缓解抖动导致的静默降级。
+    llm_max_retries: int = 2
+    llm_retry_base_backoff_seconds: float = 0.5
     rag_llm_enabled: bool = True
     embedding_provider: str = "qwen_local"
     embedding_model: str = "Qwen/Qwen3-Embedding-0.6B"
