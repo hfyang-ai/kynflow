@@ -1,10 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { Card, PageTitle, PrimaryButton } from "@/components/ui/card";
-import { apiGet, apiPostStream } from "@/lib/api";
-import type { Repository } from "@/lib/types";
+import { ErrorBanner } from "@/components/ui/error-banner";
+import { getFriendlyError } from "@/app/home/utils";
+import { apiPostStream } from "@/lib/api";
+import { useRepos } from "@/lib/queries";
 
 const samples = [
   "Why did the latest CI fail?",
@@ -15,27 +17,24 @@ const samples = [
 ];
 
 export default function ChatPage() {
-  const [repos, setRepos] = useState<Repository[]>([]);
+  const reposQuery = useRepos();
+  const repos = reposQuery.data ?? [];
   const [repoId, setRepoId] = useState("");
+  const effectiveRepoId = repoId || repos[0]?.id || "";
   const [message, setMessage] = useState("Why did the latest CI fail?");
   const [result, setResult] = useState("");
   const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    apiGet<Repository[]>("/api/repos").then((items) => {
-      setRepos(items);
-      setRepoId((current) => current || items[0]?.id || "");
-    });
-  }, []);
+  const [error, setError] = useState<string | null>(null);
 
   async function send() {
-    if (loading) return;
+    if (loading || !effectiveRepoId) return;
     setLoading(true);
     setResult("");
+    setError(null);
     try {
       await apiPostStream(
         "/api/chat/stream",
-        { repo_id: repoId, message, context: { time_range: "7d", messages: [] } },
+        { repo_id: effectiveRepoId, message, context: { time_range: "7d", messages: [] } },
         (event, rawData) => {
           if (event === "delta") {
             const data = rawData as { content?: string };
@@ -46,6 +45,8 @@ export default function ChatPage() {
           }
         },
       );
+    } catch (reason) {
+      setError(`请求失败：${getFriendlyError(reason)}`);
     } finally {
       setLoading(false);
     }
@@ -57,11 +58,19 @@ export default function ChatPage() {
         title="Agent Chat"
         description="Use native tool calling to inspect code, search memory, run specialized analysis, and draft safe actions."
       />
+      {reposQuery.error ? (
+        <ErrorBanner
+          message={`仓库列表加载失败：${getFriendlyError(reposQuery.error)}`}
+          className="mb-4"
+        />
+      ) : null}
+      <ErrorBanner message={error} onDismiss={() => setError(null)} className="mb-4" />
       <Card>
         <select
           className="mb-3 w-full rounded-md border border-line bg-panel px-3 py-2 text-sm"
-          value={repoId}
+          value={effectiveRepoId}
           onChange={(event) => setRepoId(event.target.value)}
+          aria-label="选择仓库"
         >
           {repos.map((repo) => (
             <option key={repo.id} value={repo.id}>
@@ -89,7 +98,7 @@ export default function ChatPage() {
 
         <PrimaryButton
           onClick={send}
-          disabled={loading || !repoId || !message.trim()}
+          disabled={loading || !effectiveRepoId || !message.trim()}
           className="mt-4"
         >
           {loading ? "Analyzing..." : "Ask Agent"}

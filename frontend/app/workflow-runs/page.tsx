@@ -1,10 +1,11 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { AlertTriangle, CheckCircle2, Clock3, Database, GitBranch, Workflow } from "lucide-react";
 
-import { apiGet } from "@/lib/api";
-import type { Repository } from "@/lib/types";
+import { ErrorBanner } from "@/components/ui/error-banner";
+import { getFriendlyError } from "@/app/home/utils";
+import { useApiQuery, useRepos } from "@/lib/queries";
 import { PageTitle } from "@/components/ui/card";
 import { MarkdownMessage } from "../home/components/chat";
 
@@ -43,34 +44,21 @@ const statusLabel: Record<string, string> = {
   running: "运行中",
 };
 
+const EMPTY_RUNS: WorkflowRun[] = [];
+
 export default function WorkflowRunsPage() {
-  const [repos, setRepos] = useState<Repository[]>([]);
+  const reposQuery = useRepos();
+  const repos = reposQuery.data ?? [];
   const [repoId, setRepoId] = useState("");
-  const [runs, setRuns] = useState<WorkflowRun[]>([]);
+  const effectiveRepoId = repoId || repos[0]?.id || "";
+  const runsQuery = useApiQuery<WorkflowRun[]>(
+    ["chat", "workflow-runs", effectiveRepoId],
+    effectiveRepoId ? `/api/chat/workflow-runs?repo_id=${effectiveRepoId}` : null,
+  );
+  const runs = runsQuery.data ?? EMPTY_RUNS;
   const [selectedId, setSelectedId] = useState("");
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    apiGet<Repository[]>("/api/repos")
-      .then((items) => {
-        setRepos(items);
-        setRepoId(items[0]?.id || "");
-      })
-      .catch(() => setRepos([]));
-  }, []);
-
-  useEffect(() => {
-    if (!repoId) return;
-    setLoading(true);
-    apiGet<WorkflowRun[]>(`/api/chat/workflow-runs?repo_id=${repoId}`)
-      .then((items) => {
-        setRuns(items);
-        setSelectedId((current) =>
-          items.some((item) => item.id === current) ? current : items[0]?.id || "",
-        );
-      })
-      .finally(() => setLoading(false));
-  }, [repoId]);
+  const loading = runsQuery.isLoading;
+  const loadError = reposQuery.error ?? runsQuery.error;
 
   const selected = useMemo(
     () => runs.find((item) => item.id === selectedId) ?? runs[0],
@@ -87,13 +75,16 @@ export default function WorkflowRunsPage() {
         title="工作流运行记录"
         description="按一次工程目标查看 Planner 任务图、各 Agent 执行结果、Observer 发现和最终综合结论。"
       />
+      {loadError ? (
+        <ErrorBanner message={`加载失败：${getFriendlyError(loadError)}`} className="mb-4" />
+      ) : null}
 
       <section className="grid gap-3 border-y border-line bg-panel px-4 py-4 md:grid-cols-[minmax(280px,1fr)_repeat(3,minmax(150px,220px))]">
         <label className="text-sm font-medium text-ink">
           仓库
           <select
             className="mt-2 w-full rounded-md border border-line bg-panel px-3 py-2 outline-none focus:border-sage-600"
-            value={repoId}
+            value={effectiveRepoId}
             onChange={(event) => setRepoId(event.target.value)}
           >
             {repos.map((repo) => (

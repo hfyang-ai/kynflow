@@ -1,10 +1,13 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Check, CheckCircle2, Clock3, FileText, Send, ShieldAlert, X } from "lucide-react";
 
-import { apiGet, apiPost } from "@/lib/api";
-import type { Repository } from "@/lib/types";
+import { apiPost } from "@/lib/api";
+import { ErrorBanner } from "@/components/ui/error-banner";
+import { getFriendlyError } from "@/app/home/utils";
+import { useApiQuery, useRepos } from "@/lib/queries";
 import { PageTitle, PrimaryButton } from "@/components/ui/card";
 
 type ActionDraft = {
@@ -44,41 +47,44 @@ const statusMeta: Record<string, { label: string; className: string }> = {
   failed: { label: "执行失败", className: "bg-rose-50 text-rose-600 border-rose-200" },
 };
 
+const EMPTY_DRAFTS: ActionDraft[] = [];
+const EMPTY_AUDITS: AuditLog[] = [];
+
 export default function ActionDraftsPage() {
-  const [repos, setRepos] = useState<Repository[]>([]);
+  const queryClient = useQueryClient();
+  const reposQuery = useRepos();
+  const repos = reposQuery.data ?? [];
   const [repoId, setRepoId] = useState("");
-  const [drafts, setDrafts] = useState<ActionDraft[]>([]);
-  const [audits, setAudits] = useState<AuditLog[]>([]);
+  const effectiveRepoId = repoId || repos[0]?.id || "";
+  const suffix = effectiveRepoId ? `?repo_id=${effectiveRepoId}` : "";
+  const draftsQuery = useApiQuery<ActionDraft[]>(
+    ["action-drafts", effectiveRepoId],
+    `/api/action-drafts${suffix}`,
+    { enabled: reposQuery.isSuccess },
+  );
+  const auditsQuery = useApiQuery<AuditLog[]>(
+    ["action-drafts", "audit-logs", effectiveRepoId],
+    `/api/action-drafts/audit-logs${suffix}`,
+    { enabled: reposQuery.isSuccess },
+  );
+  const drafts = draftsQuery.data ?? EMPTY_DRAFTS;
+  const audits = auditsQuery.data ?? EMPTY_AUDITS;
   const [title, setTitle] = useState("发布检查报告");
   const [content, setContent] = useState("");
   const [loading, setLoading] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
-  async function load(repo = repoId) {
-    const suffix = repo ? `?repo_id=${repo}` : "";
-    const [draftItems, auditItems] = await Promise.all([
-      apiGet<ActionDraft[]>(`/api/action-drafts${suffix}`),
-      apiGet<AuditLog[]>(`/api/action-drafts/audit-logs${suffix}`).catch(() => []),
-    ]);
-    setDrafts(draftItems);
-    setAudits(auditItems);
+  async function refreshDrafts() {
+    await queryClient.invalidateQueries({ queryKey: ["action-drafts"] });
   }
 
-  useEffect(() => {
-    apiGet<Repository[]>("/api/repos")
-      .then((items) => {
-        setRepos(items);
-        setRepoId(items[0]?.id || "");
-        return load(items[0]?.id || "");
-      })
-      .catch(() => setRepos([]));
-  }, []);
-
   async function createDraft() {
-    if (!repoId || !content.trim()) return;
+    if (!effectiveRepoId || !content.trim()) return;
     setLoading(true);
+    setActionError(null);
     try {
       await apiPost<ActionDraft>("/api/action-drafts", {
-        repo_id: repoId,
+        repo_id: effectiveRepoId,
         draft_type: "send_report",
         target_type: "repository",
         title: title.trim() || "发布检查报告",
@@ -87,7 +93,9 @@ export default function ActionDraftsPage() {
         metadata: { source: "manual_review" },
       });
       setContent("");
-      await load();
+      await refreshDrafts();
+    } catch (error) {
+      setActionError(`创建草稿失败：${getFriendlyError(error)}`);
     } finally {
       setLoading(false);
     }
@@ -95,13 +103,18 @@ export default function ActionDraftsPage() {
 
   async function changeDraft(id: string, action: "confirm" | "cancel") {
     setLoading(true);
+    setActionError(null);
     try {
       await apiPost(`/api/action-drafts/${id}/${action}`, {});
-      await load();
+      await refreshDrafts();
+    } catch (error) {
+      setActionError(`更新草稿失败：${getFriendlyError(error)}`);
     } finally {
       setLoading(false);
     }
   }
+
+  const loadError = reposQuery.error ?? draftsQuery.error ?? auditsQuery.error;
 
   const pendingCount = useMemo(
     () => drafts.filter((draft) => draft.status === "pending_confirmation").length,
@@ -117,6 +130,14 @@ export default function ActionDraftsPage() {
       <PageTitle
         title="安全草稿与人工确认"
         description="Agent 的外部写操作先落成可审查草稿；只有具备批准权限的人确认后，系统才执行并写入审计记录。"
+      />
+      {loadError ? (
+        <ErrorBanner message={`加载失败：${getFriendlyError(loadError)}`} className="mb-4" />
+      ) : null}
+      <ErrorBanner
+        message={actionError}
+        onDismiss={() => setActionError(null)}
+        className="mb-4"
       />
 
       <section className="grid gap-3 border-y border-line bg-panel px-4 py-4 sm:grid-cols-3">
@@ -138,11 +159,8 @@ export default function ActionDraftsPage() {
             仓库
             <select
               className="mt-2 w-full rounded-md border border-line bg-panel px-3 py-2 outline-none focus:border-sage-600"
-              value={repoId}
-              onChange={(event) => {
-                setRepoId(event.target.value);
-                void load(event.target.value);
-              }}
+              value={effectiveRepoId}
+              onChange={(event) => setRepoId(event.target.value)}
             >
               {repos.map((repo) => (
                 <option key={repo.id} value={repo.id}>
@@ -170,7 +188,7 @@ export default function ActionDraftsPage() {
           </label>
           <PrimaryButton
             className="mt-4 w-full gap-2"
-            disabled={!repoId || !content.trim() || loading}
+            disabled={!effectiveRepoId || !content.trim() || loading}
             onClick={createDraft}
           >
             <FileText className="h-4 w-4" />

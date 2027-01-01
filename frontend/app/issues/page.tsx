@@ -1,10 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { Card, GhostButton, PageTitle, PrimaryButton } from "@/components/ui/card";
-import { apiGet, apiPost } from "@/lib/api";
-import type { Repository } from "@/lib/types";
+import { ErrorBanner } from "@/components/ui/error-banner";
+import { getFriendlyError } from "@/app/home/utils";
+import { apiPost } from "@/lib/api";
+import { useApiQuery, useRepos } from "@/lib/queries";
 
 type Issue = {
   id: string;
@@ -15,26 +17,37 @@ type Issue = {
   body?: string;
 };
 
-export default function IssuesPage() {
-  const [issues, setIssues] = useState<Issue[]>([]);
-  const [selected, setSelected] = useState<Issue | null>(null);
-  const [analysis, setAnalysis] = useState("");
+const EMPTY_ISSUES: Issue[] = [];
 
-  useEffect(() => {
-    apiGet<Repository[]>("/api/repos").then((repos) => {
-      if (repos[0]) {
-        apiGet<Issue[]>(`/api/repos/${repos[0].id}/issues`).then((items) => {
-          setIssues(items);
-          setSelected(items[0] ?? null);
-        });
-      }
-    });
-  }, []);
+export default function IssuesPage() {
+  const reposQuery = useRepos();
+  const firstRepo = reposQuery.data?.[0];
+  const issuesQuery = useApiQuery<Issue[]>(
+    ["repos", firstRepo?.id, "issues"],
+    firstRepo ? `/api/repos/${firstRepo.id}/issues` : null,
+  );
+  const issues = issuesQuery.data ?? EMPTY_ISSUES;
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selected = issues.find((item) => item.id === selectedId) ?? issues[0] ?? null;
+  const [analysis, setAnalysis] = useState("");
+  const [analyzing, setAnalyzing] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const loadError = reposQuery.error ?? issuesQuery.error;
 
   async function analyze() {
-    if (!selected) return;
-    const data = await apiPost(`/api/issues/${selected.id}/analyze`, {});
-    setAnalysis(JSON.stringify(data, null, 2));
+    if (!selected || analyzing) return;
+    setAnalysis("");
+    setActionError(null);
+    setAnalyzing(true);
+    try {
+      const data = await apiPost(`/api/issues/${selected.id}/analyze`, {});
+      setAnalysis(JSON.stringify(data, null, 2));
+    } catch (error) {
+      setActionError(`分析失败：${getFriendlyError(error)}`);
+    } finally {
+      setAnalyzing(false);
+    }
   }
 
   return (
@@ -42,6 +55,14 @@ export default function IssuesPage() {
       <PageTitle
         title="Issue 智能分析"
         description="自动生成 Issue 分类、优先级、复杂度、负责人建议、相似问题和下一步行动项。"
+      />
+      {loadError ? (
+        <ErrorBanner message={`加载失败：${getFriendlyError(loadError)}`} className="mb-4" />
+      ) : null}
+      <ErrorBanner
+        message={actionError}
+        onDismiss={() => setActionError(null)}
+        className="mb-4"
       />
       <div className="grid gap-4 lg:grid-cols-[380px_1fr]">
         <Card>
@@ -52,10 +73,13 @@ export default function IssuesPage() {
             </span>
           </div>
           <div className="mt-4 space-y-2">
+            {issuesQuery.isLoading ? (
+              <div className="py-6 text-center text-sm text-faint">加载中...</div>
+            ) : null}
             {issues.map((issue) => (
               <GhostButton
                 key={issue.id}
-                onClick={() => setSelected(issue)}
+                onClick={() => setSelectedId(issue.id)}
                 className={
                   selected?.id === issue.id ? "border-sage-700 bg-sage-100 text-accent" : ""
                 }
@@ -83,8 +107,8 @@ export default function IssuesPage() {
               <div className="mt-1">{selected.body || "暂无正文"}</div>
             </div>
           )}
-          <PrimaryButton onClick={analyze} disabled={!selected} className="mt-4">
-            分析当前 Issue
+          <PrimaryButton onClick={analyze} disabled={!selected || analyzing} className="mt-4">
+            {analyzing ? "分析中..." : "分析当前 Issue"}
           </PrimaryButton>
           {analysis && (
             <pre className="mt-4 max-h-[520px] overflow-auto rounded-md border border-stone-200 bg-stone-100 p-4 text-xs text-ink">

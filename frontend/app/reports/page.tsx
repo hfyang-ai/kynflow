@@ -1,10 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 
 import { Card, PageTitle, PrimaryButton } from "@/components/ui/card";
-import { apiGet, apiPost } from "@/lib/api";
-import type { Repository } from "@/lib/types";
+import { ErrorBanner } from "@/components/ui/error-banner";
+import { getFriendlyError } from "@/app/home/utils";
+import { apiPost } from "@/lib/api";
+import { useRepos } from "@/lib/queries";
 
 type WeeklyReportResponse = {
   report_markdown: string;
@@ -22,32 +24,29 @@ export default function ReportsPage() {
     return date;
   }, [today]);
 
-  const [repos, setRepos] = useState<Repository[]>([]);
+  const reposQuery = useRepos();
+  const repos = reposQuery.data ?? [];
   const [repoId, setRepoId] = useState("");
+  const effectiveRepoId = repoId || repos[0]?.id || "";
   const [startDate, setStartDate] = useState(toDateInput(weekStart));
   const [endDate, setEndDate] = useState(toDateInput(today));
   const [report, setReport] = useState("");
   const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    apiGet<Repository[]>("/api/repos")
-      .then((items) => {
-        setRepos(items);
-        setRepoId(items[0]?.id || "");
-      })
-      .catch(() => setRepos([]));
-  }, []);
+  const [error, setError] = useState<string | null>(null);
 
   async function generateReport() {
-    if (!repoId) return;
+    if (!effectiveRepoId) return;
     setLoading(true);
+    setError(null);
     try {
       const data = await apiPost<WeeklyReportResponse>("/api/reports/weekly", {
-        repo_id: repoId,
+        repo_id: effectiveRepoId,
         start_date: startDate,
         end_date: endDate,
       });
       setReport(data.report_markdown);
+    } catch (reason) {
+      setError(`周报生成失败：${getFriendlyError(reason)}`);
     } finally {
       setLoading(false);
     }
@@ -59,6 +58,13 @@ export default function ReportsPage() {
         title="研发周报生成"
         description="按时间范围统计 Issues、PRs、Merged PRs、Open PRs 和失败 CI，生成适合发给团队负责人的 Markdown 周报。"
       />
+      {reposQuery.error ? (
+        <ErrorBanner
+          message={`仓库列表加载失败：${getFriendlyError(reposQuery.error)}`}
+          className="mb-4"
+        />
+      ) : null}
+      <ErrorBanner message={error} onDismiss={() => setError(null)} className="mb-4" />
 
       <div className="grid gap-4 lg:grid-cols-[360px_1fr]">
         <Card>
@@ -67,7 +73,7 @@ export default function ReportsPage() {
               仓库
               <select
                 className="mt-2 w-full rounded-md border border-line bg-panel px-3 py-2 outline-none transition focus:border-sage-600 focus:ring-2 focus:ring-sage-100"
-                value={repoId}
+                value={effectiveRepoId}
                 onChange={(event) => setRepoId(event.target.value)}
               >
                 {repos.map((repo) => (
@@ -98,7 +104,7 @@ export default function ReportsPage() {
               />
             </label>
 
-            <PrimaryButton onClick={generateReport} disabled={!repoId || loading}>
+            <PrimaryButton onClick={generateReport} disabled={!effectiveRepoId || loading}>
               {loading ? "生成中..." : "生成周报"}
             </PrimaryButton>
           </div>

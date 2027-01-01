@@ -21,7 +21,6 @@ import {
 
 import { apiDelete, apiGet, apiPost, apiPostStream, apiUpload } from "@/lib/api";
 import type { Repository } from "@/lib/types";
-import { FeedbackControls } from "@/components/feedback-controls";
 import { useWorkspaceChat } from "@/components/workspace-chat-provider";
 
 import type {
@@ -65,12 +64,6 @@ import {
   wait,
 } from "./utils";
 
-import {
-  ChatTraceInline,
-  ContextDiagnostics,
-  MarkdownMessage,
-  WorkflowPlanCard,
-} from "./components/chat";
 import { SkillMcpWorkspace } from "./components/skill-mcp";
 import { ErrorBanner } from "@/components/ui/error-banner";
 import { CIAnalysisOverlay, IssueAnalysisOverlay, PRAnalysisOverlay } from "./components/analysis";
@@ -84,7 +77,8 @@ import {
   WorkspaceDetail,
   WorkspaceItemButton,
 } from "./components/workspace";
-import { MemoryHubWorkspace, MemoryIndexPromptCard } from "./components/memory";
+import { MemoryHubWorkspace } from "./components/memory";
+import { ChatMessages } from "./components/chat-messages";
 import {
   KnowledgeGraphWorkspace,
   knowledgeGraphNodeKey,
@@ -111,9 +105,10 @@ export default function DashboardPage() {
     conversationMap,
     selectedConversationId,
     expandedRepoIds,
-    messages,
     loading,
     reposError,
+    actionError: chatActionError,
+    clearActionError: clearChatActionError,
     selectedRepo,
     selectedRepoConversations,
     selectedConversation,
@@ -178,6 +173,7 @@ export default function DashboardPage() {
   const [graphLoadingRepoId, setGraphLoadingRepoId] = useState<string | null>(null);
   const [graphError, setGraphError] = useState<string | null>(null);
   const [repoDataError, setRepoDataError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   // CI 列表不再返回全量日志，选中某次运行时按需拉取详情。
   const [runDetailById, setRunDetailById] = useState<Record<string, WorkflowRun>>({});
   const [graphQuery, setGraphQuery] = useState("");
@@ -197,6 +193,12 @@ export default function DashboardPage() {
   const [addProjectStatus, setAddProjectStatus] = useState<AddProjectStatus | null>(null);
   const [connectingProject, setConnectingProject] = useState(false);
   const [planMode, setPlanMode] = useState(false);
+  function runAction(action: () => Promise<void>, fallbackMessage: string) {
+    void action().catch((error: unknown) => {
+      setActionError(`${fallbackMessage}：${getFriendlyError(error)}`);
+    });
+  }
+
   const handleSend = () => {
     const text = message.trim();
     if (!text || !selectedRepo) return;
@@ -241,7 +243,6 @@ export default function DashboardPage() {
   const preserveWorkspaceSelectionRef = useRef(false);
   // 当前选中的仓库 id：用于丢弃「切仓库后迟到的旧响应」，避免数据串仓。
   const activeRepoIdRef = useRef(selectedRepoId);
-  const chatScrollRef = useRef<HTMLDivElement>(null);
   const promptRowRef = useRef<HTMLDivElement>(null);
   const promptMeasureRef = useRef<HTMLDivElement>(null);
   const [visiblePromptCount, setVisiblePromptCount] = useState(5);
@@ -938,7 +939,9 @@ export default function DashboardPage() {
       loadProjectIndexState(selectedRepo.id);
       loadKnowledgeGraph(selectedRepo.id);
       if (!promptStateByRepo[selectedRepo.id]) {
-        loadPromptSuggestions(selectedRepo.id).catch(() => undefined);
+        loadPromptSuggestions(selectedRepo.id).catch((error: unknown) =>
+          setActionError(`推荐问题加载失败：${getFriendlyError(error)}`),
+        );
       }
     } else {
       setTeamMembers([]);
@@ -971,12 +974,6 @@ export default function DashboardPage() {
     setCiAnalysisError(null);
     setCollapsedGroups({});
   }, [selectedRepo?.id, workspaceTab]);
-
-  useEffect(() => {
-    const node = chatScrollRef.current;
-    if (!node) return;
-    node.scrollTo({ top: node.scrollHeight, behavior: loading ? "smooth" : "auto" });
-  }, [messages, loading]);
 
   useEffect(() => {
     if (promptSuggestions.length === 0) {
@@ -1286,22 +1283,6 @@ export default function DashboardPage() {
     await loadPromptSuggestions(selectedRepo.id, exclude);
   }
 
-  function toggleAssistantTrace(messageId: string) {
-    setMessages((items) =>
-      items.map((item) =>
-        item.id === messageId ? { ...item, traceCollapsed: !item.traceCollapsed } : item,
-      ),
-    );
-  }
-
-  function toggleContextDiagnostics(messageId: string) {
-    setMessages((items) =>
-      items.map((item) =>
-        item.id === messageId ? { ...item, contextCollapsed: !item.contextCollapsed } : item,
-      ),
-    );
-  }
-
   const ownerOptions = useMemo(() => {
     const people = new Set<string>();
     issues.forEach((issue) => {
@@ -1400,8 +1381,6 @@ export default function DashboardPage() {
   const analysisModalRun = analysisModalRunId
     ? runs.find((item) => item.id === analysisModalRunId)
     : undefined;
-  const isEmptyConversation =
-    messages.length === 0 || (messages.length === 1 && messages[0]?.id.startsWith("welcome-"));
   const indexSnoozed = Boolean(
     selectedProjectIndexState?.snoozed_until &&
     new Date(selectedProjectIndexState.snoozed_until).getTime() > Date.now(),
@@ -1452,6 +1431,7 @@ export default function DashboardPage() {
                 onClick={openAddProject}
                 className="inline-flex h-8 w-8 items-center justify-center rounded-md text-ink transition hover:bg-panel"
                 title="添加项目"
+                aria-label="添加项目"
               >
                 <Plus className="h-4 w-4" />
               </button>
@@ -1460,6 +1440,7 @@ export default function DashboardPage() {
                 disabled={!selectedRepo || syncing}
                 className="inline-flex h-8 w-8 items-center justify-center rounded-md text-ink transition hover:bg-panel disabled:opacity-50"
                 title="刷新当前项目"
+                aria-label="刷新当前项目"
               >
                 <RefreshCw className={`h-4 w-4 ${syncing ? "animate-spin" : ""}`} />
               </button>
@@ -1486,6 +1467,16 @@ export default function DashboardPage() {
         <div
           className={`min-h-0 flex-1 overflow-y-auto ${isSidebarCollapsed ? "p-2" : "px-3 py-2"}`}
         >
+          {!isSidebarCollapsed && (actionError || chatActionError) && (
+            <ErrorBanner
+              message={actionError ?? chatActionError ?? ""}
+              onDismiss={() => {
+                setActionError(null);
+                clearChatActionError();
+              }}
+              className="mb-2"
+            />
+          )}
           {repos.length === 0 && !isSidebarCollapsed && (
             <div className="space-y-2">
               {reposError ? (
@@ -1507,7 +1498,7 @@ export default function DashboardPage() {
             return isSidebarCollapsed ? (
               <button
                 key={repo.id}
-                onClick={() => selectProject(repo).catch(() => undefined)}
+                onClick={() => runAction(() => selectProject(repo), "切换项目失败")}
                 className={`mb-2 inline-flex h-9 w-9 items-center justify-center rounded-md transition ${
                   isSelectedRepo ? "bg-panel text-ink shadow-sm" : "text-muted hover:bg-panel"
                 }`}
@@ -1521,7 +1512,7 @@ export default function DashboardPage() {
                   className={`group flex h-9 items-center gap-1 rounded-md px-1 transition ${isSelectedRepo ? "bg-panel-3" : "hover:bg-panel-3"}`}
                 >
                   <button
-                    onClick={() => selectProject(repo).catch(() => undefined)}
+                    onClick={() => runAction(() => selectProject(repo), "切换项目失败")}
                     className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-faint transition hover:bg-panel"
                   >
                     <ChevronDown
@@ -1529,7 +1520,7 @@ export default function DashboardPage() {
                     />
                   </button>
                   <button
-                    onClick={() => selectProject(repo).catch(() => undefined)}
+                    onClick={() => runAction(() => selectProject(repo), "切换项目失败")}
                     className="flex min-w-0 flex-1 items-center gap-2 text-left"
                   >
                     <Folder className="h-4 w-4 shrink-0 text-faint" />
@@ -1540,7 +1531,7 @@ export default function DashboardPage() {
                   <button
                     onClick={(event) => {
                       event.stopPropagation();
-                      addConversation(repo).catch(() => undefined);
+                      runAction(() => addConversation(repo), "创建会话失败");
                     }}
                     className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-faint opacity-0 transition hover:bg-panel hover:text-ink group-hover:opacity-100"
                     title="添加会话"
@@ -1550,7 +1541,7 @@ export default function DashboardPage() {
                   <button
                     onClick={(event) => {
                       event.stopPropagation();
-                      removeRepo(repo).catch(() => undefined);
+                      runAction(() => removeRepo(repo), "移除项目失败");
                     }}
                     className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-faint opacity-0 transition hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100"
                     title="移除项目"
@@ -1570,7 +1561,7 @@ export default function DashboardPage() {
                       >
                         <button
                           onClick={() =>
-                            selectConversation(repo, conversation).catch(() => undefined)
+                            runAction(() => selectConversation(repo, conversation), "切换会话失败")
                           }
                           className={`flex h-8 min-w-0 flex-1 items-center justify-between gap-2 rounded-md px-2 text-left text-sm transition ${
                             selectedConversationId === conversation.id
@@ -1586,7 +1577,7 @@ export default function DashboardPage() {
                         </button>
                         <button
                           onClick={() =>
-                            removeConversation(repo, conversation).catch(() => undefined)
+                            runAction(() => removeConversation(repo, conversation), "删除会话失败")
                           }
                           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-faint opacity-0 transition hover:bg-rose-50 hover:text-rose-600 group-hover/conversation:opacity-100"
                           title="删除会话"
@@ -1632,7 +1623,7 @@ export default function DashboardPage() {
                 value={selectedRepoId}
                 onChange={(event) => {
                   const repo = repos.find((item) => item.id === event.target.value);
-                  if (repo) selectProject(repo).catch(() => undefined);
+                  if (repo) runAction(() => selectProject(repo), "切换项目失败");
                 }}
                 className="h-9 min-w-0 flex-1 rounded-md border border-line bg-panel px-2 text-sm text-ink outline-none"
                 aria-label="切换项目"
@@ -1693,9 +1684,25 @@ export default function DashboardPage() {
         </section>
 
         <div
-          className={`${isMobileViewport ? "hidden" : ""} col-start-2 row-span-2 row-start-1 cursor-col-resize border-x border-line bg-stone-100 transition hover:bg-sage-100`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整 Workspace 宽度"
+          aria-valuemin={360}
+          aria-valuemax={640}
+          aria-valuenow={workspaceWidth}
+          tabIndex={isMobileViewport ? -1 : 0}
+          className={`${isMobileViewport ? "hidden" : ""} col-start-2 row-span-2 row-start-1 cursor-col-resize border-x border-line bg-stone-100 transition hover:bg-sage-100 focus-visible:bg-sage-100 focus-visible:outline-none`}
           onMouseDown={startResize}
-          title="拖拽调整 Workspace 宽度"
+          onKeyDown={(event) => {
+            if (event.key === "ArrowLeft") {
+              event.preventDefault();
+              setWorkspaceWidth((width) => Math.min(640, width + 16));
+            } else if (event.key === "ArrowRight") {
+              event.preventDefault();
+              setWorkspaceWidth((width) => Math.max(360, width - 16));
+            }
+          }}
+          title="拖拽调整 Workspace 宽度（聚焦后可用左右方向键微调）"
         />
 
         <aside
@@ -1969,137 +1976,18 @@ export default function DashboardPage() {
         </aside>
 
         <section className="flex min-h-0 min-w-0 flex-col bg-panel">
-          <div ref={chatScrollRef} className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-            <div className="flex w-full flex-col gap-4">
-              {messages.map((item) => {
-                const isWelcome = item.id.startsWith("welcome-");
-                const traceItems = item.traceItems ?? [];
-                const failedTools = (item.toolCalls ?? []).filter(
-                  (call) => call.status === "error",
-                );
-                const failedToolTitle = failedTools
-                  .map((call) => `${call.tool_name}: ${call.error ?? "failed"}`)
-                  .join("\n");
-                return (
-                  <div
-                    key={item.id}
-                    className={`flex ${item.role === "user" ? "justify-end" : "justify-start"}`}
-                  >
-                    <div
-                      className={`${isWelcome ? "w-full max-w-none rounded-md" : "max-w-[80%] rounded-xl"} px-4 py-3 text-sm leading-7 ${
-                        item.role === "user"
-                          ? "bg-accent text-accent-ink"
-                          : "border border-line bg-panel text-ink"
-                      }`}
-                    >
-                      {item.role === "assistant" ? (
-                        <>
-                          {item.workflowPlan && (
-                            <WorkflowPlanCard
-                              plan={item.workflowPlan}
-                              status={item.planStatus ?? "ready"}
-                              disabled={
-                                loading ||
-                                Boolean(item.responsePending) ||
-                                item.planStatus === "done"
-                              }
-                              onExecute={() => executeWorkflowPlan(item.id)}
-                            />
-                          )}
-                          {item.content.trim() ? (
-                            <div className={item.workflowPlan ? "mt-3" : ""}>
-                              <MarkdownMessage content={item.content} />
-                            </div>
-                          ) : traceItems.length === 0 ? (
-                            <div className="text-faint">Agent 正在分析...</div>
-                          ) : null}
-                        </>
-                      ) : (
-                        <div className="whitespace-pre-wrap">{item.content}</div>
-                      )}
-                      {item.route && (
-                        <div className="mt-3 flex flex-wrap gap-2 border-t border-line pt-2 text-xs text-faint">
-                          <span>route: {item.route}</span>
-                          <span>tools: {item.toolCalls?.length ?? 0}</span>
-                          {failedTools.length > 0 && (
-                            <span className="text-rose-600" title={failedToolTitle}>
-                              failed: {failedTools.length}
-                            </span>
-                          )}
-                        </div>
-                      )}
-                      {item.role === "assistant" &&
-                        item.compressionStats &&
-                        Object.keys(item.compressionStats).length > 0 && (
-                          <ContextDiagnostics
-                            compressionStats={item.compressionStats}
-                            progressiveCompaction={item.progressiveCompaction ?? {}}
-                            modelUsage={item.modelUsage ?? []}
-                            contextDiagnostics={item.contextDiagnostics ?? {}}
-                            collapsed={item.contextCollapsed !== false}
-                            onToggle={() => toggleContextDiagnostics(item.id)}
-                          />
-                        )}
-                      {item.role === "assistant" && traceItems.length > 0 && (
-                        <div className="mt-3">
-                          <ChatTraceInline
-                            traceItems={traceItems}
-                            collapsed={item.responsePending ? false : Boolean(item.traceCollapsed)}
-                            responsePending={Boolean(item.responsePending)}
-                            onToggle={() => toggleAssistantTrace(item.id)}
-                          />
-                        </div>
-                      )}
-                      {item.role === "assistant" &&
-                        item.responsePending &&
-                        (traceItems.length > 0 || item.content.trim()) && (
-                          <div className="mt-3 flex items-center gap-2 rounded-md border border-sage-700 bg-sage-100 px-3 py-2 text-xs text-muted">
-                            <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-accent" />
-                            <span>Agent 正在回复，工具结果已收集，正在整理最终回答...</span>
-                          </div>
-                        )}
-                      {item.role === "assistant" &&
-                        item.messageId &&
-                        !item.responsePending &&
-                        selectedRepo &&
-                        selectedConversation && (
-                          <FeedbackControls
-                            repoId={selectedRepo.id}
-                            conversationId={selectedConversation.id}
-                            messageId={item.messageId}
-                            initialFeedback={item.feedback}
-                            onSaved={(feedback) =>
-                              setMessages((current) =>
-                                current.map((message) =>
-                                  message.id === item.id ? { ...message, feedback } : message,
-                                ),
-                              )
-                            }
-                          />
-                        )}
-                    </div>
-                  </div>
-                );
-              })}
-              {selectedRepo &&
-                isEmptyConversation &&
-                selectedProjectIndexState &&
-                !indexSnoozed &&
-                selectedProjectIndexState.status !== "ready" && (
-                  <MemoryIndexPromptCard
-                    repo={selectedRepo}
-                    state={selectedProjectIndexState}
-                    scanning={
-                      indexScanningRepoId === selectedRepo.id ||
-                      selectedProjectIndexState.status === "building"
-                    }
-                    error={indexActionError}
-                    onStartScan={startProjectIndexScan}
-                    onSnooze={snoozeProjectIndexPrompt}
-                  />
-                )}
-            </div>
-          </div>
+          <ChatMessages
+            loading={loading}
+            selectedRepo={selectedRepo}
+            selectedConversation={selectedConversation}
+            selectedProjectIndexState={selectedProjectIndexState}
+            indexSnoozed={indexSnoozed}
+            indexScanningRepoId={indexScanningRepoId}
+            indexActionError={indexActionError}
+            onStartScan={startProjectIndexScan}
+            onSnooze={snoozeProjectIndexPrompt}
+            onExecuteWorkflowPlan={executeWorkflowPlan}
+          />
 
           <div className="border-t border-line bg-panel/90 p-4">
             <div className="w-full">

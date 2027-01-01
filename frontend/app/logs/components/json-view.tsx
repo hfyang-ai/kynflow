@@ -127,6 +127,7 @@ export function JsonBlock({
           disabled={empty}
           className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-sm px-1.5 py-0.5 text-[10px] text-faint transition hover:bg-panel-3 hover:text-ink disabled:opacity-40"
           title="复制 JSON"
+          aria-label="复制 JSON"
         >
           {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
           {copied ? "已复制" : "复制"}

@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { Card, GhostButton, PageTitle, PrimaryButton } from "@/components/ui/card";
 import { ErrorBanner } from "@/components/ui/error-banner";
-import { apiGet, apiPost } from "@/lib/api";
-import type { Repository } from "@/lib/types";
+import { getFriendlyError } from "@/app/home/utils";
+import { apiPost } from "@/lib/api";
+import { useApiQuery, useRepos } from "@/lib/queries";
 
 type PullRequest = {
   id: string;
@@ -15,34 +16,36 @@ type PullRequest = {
   files: { filename: string; additions: number; deletions: number }[];
 };
 
-export default function PullRequestsPage() {
-  const [prs, setPrs] = useState<PullRequest[]>([]);
-  const [selected, setSelected] = useState<PullRequest | null>(null);
-  const [analysis, setAnalysis] = useState("");
-  const [error, setError] = useState<string | null>(null);
+const EMPTY_PRS: PullRequest[] = [];
 
-  useEffect(() => {
-    apiGet<Repository[]>("/api/repos")
-      .then((repos) => {
-        if (!repos[0]) return;
-        return apiGet<PullRequest[]>(`/api/repos/${repos[0].id}/pull-requests`).then((items) => {
-          setPrs(items);
-          setSelected(items[0] ?? null);
-        });
-      })
-      .catch((reason: unknown) => {
-        setError(reason instanceof Error ? reason.message : "加载 Pull Requests 失败");
-      });
-  }, []);
+export default function PullRequestsPage() {
+  const reposQuery = useRepos();
+  const firstRepo = reposQuery.data?.[0];
+  const prsQuery = useApiQuery<PullRequest[]>(
+    ["repos", firstRepo?.id, "pull-requests"],
+    firstRepo ? `/api/repos/${firstRepo.id}/pull-requests` : null,
+  );
+  const prs = prsQuery.data ?? EMPTY_PRS;
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selected = prs.find((item) => item.id === selectedId) ?? prs[0] ?? null;
+  const [analysis, setAnalysis] = useState("");
+  const [analyzing, setAnalyzing] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const loadError = reposQuery.error ?? prsQuery.error;
 
   async function analyze() {
-    if (!selected) return;
-    setError(null);
+    if (!selected || analyzing) return;
+    setAnalysis("");
+    setActionError(null);
+    setAnalyzing(true);
     try {
       const data = await apiPost(`/api/pull-requests/${selected.id}/analyze`, {});
       setAnalysis(JSON.stringify(data, null, 2));
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "PR 分析失败");
+      setActionError(`PR 分析失败：${getFriendlyError(reason)}`);
+    } finally {
+      setAnalyzing(false);
     }
   }
 
@@ -52,7 +55,17 @@ export default function PullRequestsPage() {
         title="PR Review 助手"
         description="读取 changed files 和 diff，生成 PR 摘要、风险点、Review Checklist 与测试建议。"
       />
-      {error && <ErrorBanner message={error} onDismiss={() => setError(null)} className="mb-4" />}
+      {loadError ? (
+        <ErrorBanner
+          message={`加载 Pull Requests 失败：${getFriendlyError(loadError)}`}
+          className="mb-4"
+        />
+      ) : null}
+      <ErrorBanner
+        message={actionError}
+        onDismiss={() => setActionError(null)}
+        className="mb-4"
+      />
       <div className="grid gap-4 lg:grid-cols-[380px_1fr]">
         <Card>
           <div className="flex items-center justify-between">
@@ -62,10 +75,13 @@ export default function PullRequestsPage() {
             </span>
           </div>
           <div className="mt-4 space-y-2">
+            {prsQuery.isLoading ? (
+              <div className="py-6 text-center text-sm text-faint">加载中...</div>
+            ) : null}
             {prs.map((pr) => (
               <GhostButton
                 key={pr.id}
-                onClick={() => setSelected(pr)}
+                onClick={() => setSelectedId(pr.id)}
                 className={
                   selected?.id === pr.id ? "border-sage-700 bg-sage-100 text-accent" : ""
                 }
@@ -98,8 +114,8 @@ export default function PullRequestsPage() {
               </div>
             </div>
           )}
-          <PrimaryButton onClick={analyze} disabled={!selected} className="mt-4">
-            生成 PR 分析
+          <PrimaryButton onClick={analyze} disabled={!selected || analyzing} className="mt-4">
+            {analyzing ? "分析中..." : "生成 PR 分析"}
           </PrimaryButton>
           {analysis && (
             <pre className="mt-4 max-h-[520px] overflow-auto rounded-md border border-stone-200 bg-stone-100 p-4 text-xs text-ink">

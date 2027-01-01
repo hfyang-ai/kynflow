@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   AlertTriangle,
   ChevronLeft,
@@ -10,10 +10,10 @@ import {
   Search,
 } from "lucide-react";
 
-import { apiGet } from "@/lib/api";
 import type { Repository } from "@/lib/types";
-import { PageTitle } from "@/components/ui/card";
 import { getFriendlyError } from "@/app/home/utils";
+import { useApiQuery, useRepos } from "@/lib/queries";
+import { PageTitle } from "@/components/ui/card";
 
 import {
   AgentRunList,
@@ -57,6 +57,7 @@ const statusOptions: Record<LogTab, string[]> = {
 };
 
 const initialRange = rangeForPreset("7d");
+const EMPTY_REPOS: Repository[] = [];
 
 export default function LogsPage() {
   const [tab, setTab] = useState<LogTab>("agent-runs");
@@ -69,86 +70,47 @@ export default function LogsPage() {
   const [appliedKeyword, setAppliedKeyword] = useState("");
   const [page, setPage] = useState(0);
 
-  const [repos, setRepos] = useState<Repository[]>([]);
-  const [summary, setSummary] = useState<LogSummary | null>(null);
-  const [items, setItems] = useState<
-    AgentRunLog[] | ChatMessageLog[] | AuditLogEntry[] | WorkflowRunLog[]
-  >([]);
-  const [total, setTotal] = useState(0);
-  // 记录当前 items 属于哪个 tab：切换 tab 后 React 会先用旧数据重渲染，
-  // 若不校验就会把 AgentRunLog 喂给 ChatMessageList（缺 content 字段）直接崩。
-  const [loadedTab, setLoadedTab] = useState<LogTab | null>(null);
-  const [window, setWindow] = useState<{ start?: string | null; end?: string | null }>({});
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  // 递增序号：快速连点 tab 时只认最后一次请求，避免旧响应覆盖新 tab 的数据。
-  const requestSeq = useRef(0);
+  const reposQuery = useRepos();
+  const repos = reposQuery.data ?? EMPTY_REPOS;
 
-  useEffect(() => {
-    apiGet<Repository[]>("/api/repos")
-      .then((rows) => setRepos(rows))
-      .catch(() => setRepos([]));
-  }, []);
+  const summaryParams = new URLSearchParams();
+  if (start) summaryParams.set("start", dayStartIso(start));
+  if (end) summaryParams.set("end", dayEndIso(end));
+  if (repoId) summaryParams.set("repo_id", repoId);
+  const summaryQuery = useApiQuery<LogSummary>(
+    ["logs", "summary", start, end, repoId],
+    `/api/logs/summary?${summaryParams.toString()}`,
+  );
+  const summary = summaryQuery.data ?? null;
 
-  const loadSummary = useCallback(async () => {
-    const params = new URLSearchParams();
-    if (start) params.set("start", dayStartIso(start));
-    if (end) params.set("end", dayEndIso(end));
-    if (repoId) params.set("repo_id", repoId);
-    try {
-      setSummary(await apiGet<LogSummary>(`/api/logs/summary?${params.toString()}`));
-    } catch {
-      setSummary(null);
-    }
-  }, [start, end, repoId]);
-
-  const loadEntries = useCallback(async () => {
-    const params = new URLSearchParams({
-      limit: String(PAGE_SIZE),
-      offset: String(page * PAGE_SIZE),
-    });
-    if (start) params.set("start", dayStartIso(start));
-    if (end) params.set("end", dayEndIso(end));
-    if (repoId) params.set("repo_id", repoId);
-    if (status) params.set("status", status);
-    if (appliedKeyword.trim()) params.set("q", appliedKeyword.trim());
-    const seq = requestSeq.current + 1;
-    requestSeq.current = seq;
-    setLoading(true);
-    setError(null);
-    try {
-      const data = await apiGet<LogPageResponse<unknown>>(
-        `/api/logs/${tab}?${params.toString()}`,
-      );
-      if (seq !== requestSeq.current) return;
-      setItems(
-        data.items as AgentRunLog[] | ChatMessageLog[] | AuditLogEntry[] | WorkflowRunLog[],
-      );
-      setTotal(data.total);
-      setWindow({ start: data.start, end: data.end });
-      setLoadedTab(tab);
-    } catch (err) {
-      if (seq !== requestSeq.current) return;
-      setError(getFriendlyError(err));
-      setItems([]);
-      setTotal(0);
-      setLoadedTab(tab);
-    } finally {
-      if (seq === requestSeq.current) setLoading(false);
-    }
-  }, [tab, page, start, end, repoId, status, appliedKeyword]);
-
-  useEffect(() => {
-    void loadEntries();
-  }, [loadEntries]);
-
-  useEffect(() => {
-    void loadSummary();
-  }, [loadSummary]);
+  const entriesParams = new URLSearchParams({
+    limit: String(PAGE_SIZE),
+    offset: String(page * PAGE_SIZE),
+  });
+  if (start) entriesParams.set("start", dayStartIso(start));
+  if (end) entriesParams.set("end", dayEndIso(end));
+  if (repoId) entriesParams.set("repo_id", repoId);
+  if (status) entriesParams.set("status", status);
+  if (appliedKeyword.trim()) entriesParams.set("q", appliedKeyword.trim());
+  const entriesQuery = useApiQuery<LogPageResponse<unknown>>(
+    ["logs", "entries", tab, page, start, end, repoId, status, appliedKeyword],
+    `/api/logs/${tab}?${entriesParams.toString()}`,
+  );
+  const items = (entriesQuery.data?.items ?? []) as
+    | AgentRunLog[]
+    | ChatMessageLog[]
+    | AuditLogEntry[]
+    | WorkflowRunLog[];
+  const total = entriesQuery.data?.total ?? 0;
+  const window = entriesQuery.data
+    ? { start: entriesQuery.data.start, end: entriesQuery.data.end }
+    : {};
+  const loading = entriesQuery.isFetching || summaryQuery.isFetching;
+  const error = entriesQuery.error ? getFriendlyError(entriesQuery.error) : null;
+  // 当前 query key（tab）尚无数据时 isLoading 为 true；有数据后即使后台刷新也保持可渲染。
+  const listReady = !entriesQuery.isLoading;
 
   const activeTab = useMemo(() => logTabs.find((item) => item.key === tab)!, [tab]);
-  // 只有拿到「与当前 tab 对应」的数据才渲染列表，避免跨 tab 的类型错配。
-  const listReady = loadedTab === tab;
 
   function applyPreset(next: DateRangePreset) {
     const range = rangeForPreset(next);
@@ -164,8 +126,8 @@ export default function LogsPage() {
   }
 
   function refresh() {
-    void loadEntries();
-    void loadSummary();
+    void entriesQuery.refetch();
+    void summaryQuery.refetch();
   }
 
   const from = total === 0 ? 0 : page * PAGE_SIZE + 1;
@@ -357,9 +319,11 @@ export default function LogsPage() {
           })}
           <p className="pt-1 text-[11px] leading-5 text-faint">
             统计窗口
-            {window.start
-              ? `：${formatDateTime(window.start)} → ${formatDateTime(window.end)}`
-              : "：不限时间"}
+            {summaryQuery.error
+              ? "：统计加载失败"
+              : window.start
+                ? `：${formatDateTime(window.start)} → ${formatDateTime(window.end)}`
+                : "：不限时间"}
           </p>
         </aside>
 

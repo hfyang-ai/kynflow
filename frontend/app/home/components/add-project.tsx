@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { ChevronLeft, Folder, Home, Loader2, X } from "lucide-react";
 
 import { apiGet } from "@/lib/api";
+import { Modal } from "@/components/ui/modal";
 import type { AddProjectSource, AddProjectStatus } from "../types";
 import { parseRepositoryInput } from "../utils";
 
@@ -53,19 +54,19 @@ export function DirectoryPicker({
   }, []);
 
   return (
-    <div className="absolute inset-0 z-[60] flex items-center justify-center bg-stone-950/50 p-6 backdrop-blur-sm">
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="选择本地目录"
-        className="flex max-h-[80vh] w-full max-w-lg flex-col overflow-hidden rounded-lg border border-line bg-panel shadow-2xl"
-      >
+    <Modal
+      onClose={onClose}
+      ariaLabel="选择本地目录"
+      containerClassName="z-[60] flex items-center justify-center bg-stone-950/50 p-6 backdrop-blur-sm"
+    >
+      <div className="flex max-h-[80vh] w-full max-w-lg flex-col overflow-hidden rounded-lg border border-line bg-panel shadow-2xl">
         <div className="flex items-center justify-between gap-4 border-b border-sage-700 px-4 py-3">
           <div className="text-sm font-semibold text-ink">选择本地目录</div>
           <button
             onClick={onClose}
             className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-line bg-panel text-muted transition hover:bg-sage-100"
             title="关闭"
+            aria-label="关闭"
           >
             <X className="h-4 w-4" />
           </button>
@@ -77,6 +78,7 @@ export function DirectoryPicker({
             disabled={!parent || loading}
             className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-line bg-panel text-muted transition hover:bg-sage-100 disabled:opacity-40"
             title="返回上级"
+            aria-label="返回上级"
           >
             <ChevronLeft className="h-4 w-4" />
           </button>
@@ -85,6 +87,7 @@ export function DirectoryPicker({
             disabled={loading}
             className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-line bg-panel text-muted transition hover:bg-sage-100 disabled:opacity-40"
             title="主目录"
+            aria-label="主目录"
           >
             <Home className="h-4 w-4" />
           </button>
@@ -137,7 +140,7 @@ export function DirectoryPicker({
           </button>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }
 
@@ -195,13 +198,13 @@ export function AddProjectOverlay({
     : "例如 ~/code/repos，留空则使用默认缓存目录";
 
   return (
-    <div className="absolute inset-0 z-50 flex items-center justify-center bg-stone-950/35 p-6 backdrop-blur-sm">
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="add-project-title"
-        className="flex max-h-[calc(100%-24px)] w-full max-w-5xl flex-col overflow-hidden rounded-lg border border-line bg-panel shadow-2xl"
-      >
+    <Modal
+      onClose={onClose}
+      dismissible={!loading}
+      ariaLabelledBy="add-project-title"
+      containerClassName="flex items-center justify-center bg-stone-950/35 p-6 backdrop-blur-sm"
+    >
+      <div className="flex max-h-[calc(100%-24px)] w-full max-w-5xl flex-col overflow-hidden rounded-lg border border-line bg-panel shadow-2xl">
         <div className="flex items-start justify-between gap-4 border-b border-sage-700 bg-panel px-5 py-4">
           <div className="min-w-0">
             <div className="text-xs font-semibold uppercase tracking-[0.18em] text-accent">
@@ -216,6 +219,7 @@ export function AddProjectOverlay({
             disabled={loading}
             className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-line bg-panel text-muted transition hover:bg-sage-100 disabled:opacity-60"
             title="关闭"
+            aria-label="关闭"
           >
             <X className="h-4 w-4" />
           </button>
@@ -282,6 +286,7 @@ export function AddProjectOverlay({
                           onClick={() => setDirPickerOpen(true)}
                           className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-md border border-line bg-panel text-faint transition hover:bg-sage-100 hover:text-ink"
                           title="选择目录"
+            aria-label="选择目录"
                         >
                           <Folder className="h-4 w-4" />
                         </button>
@@ -309,6 +314,7 @@ export function AddProjectOverlay({
                         onClick={() => setDirPickerOpen(true)}
                         className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-md border border-line bg-panel text-faint transition hover:bg-sage-100 hover:text-ink"
                         title="选择目录"
+            aria-label="选择目录"
                       >
                         <Folder className="h-4 w-4" />
                       </button>
@@ -448,6 +454,6 @@ export function AddProjectOverlay({
           onClose={() => setDirPickerOpen(false)}
         />
       )}
-    </div>
+    </Modal>
   );
 }

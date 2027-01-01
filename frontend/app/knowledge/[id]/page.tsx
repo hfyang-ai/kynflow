@@ -1,6 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Modal } from "@/components/ui/modal";
+import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import {
@@ -23,6 +25,7 @@ import {
 
 import { RetrievalSettings } from "@/components/rag/retrieval-settings";
 import { apiGet, apiPatch, apiPost, apiUpload } from "@/lib/api";
+import { useApiQuery } from "@/lib/queries";
 import {
   formatBytes,
   formatDate,
@@ -65,61 +68,61 @@ const answerGateLabel: Record<string, string> = {
   conflict: "证据冲突",
 };
 
+const EMPTY_DOCUMENTS: KnowledgeDocument[] = [];
+const EMPTY_HISTORY: RetrievalHistory[] = [];
+
 export default function KnowledgeBaseDetailPage() {
   const id = String(useParams<{ id: string }>().id);
+  const queryClient = useQueryClient();
   const fileInput = useRef<HTMLInputElement>(null);
   const [tab, setTab] = useState<Tab>("documents");
-  const [knowledge, setKnowledge] = useState<KnowledgeBase | null>(null);
-  const [documents, setDocuments] = useState<KnowledgeDocument[]>([]);
-  const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
-  const [config, setConfig] = useState<KnowledgeConfig | null>(null);
+
+  const baseQuery = useApiQuery<KnowledgeBase>(["rag", "knowledge", id], `/api/rag/repositories/${id}`);
+  const docsQuery = useApiQuery<KnowledgeDocument[]>(
+    ["rag", "knowledge", id, "documents"],
+    `/api/rag/repositories/${id}/documents`,
+  );
+  const historyQuery = useApiQuery<RetrievalHistory[]>(
+    ["rag", "knowledge", id, "retrieval-tests"],
+    `/api/rag/repositories/${id}/retrieval-tests`,
+  );
+  // 模型目录基本不变，只在进入页面时拉一次。
+  const modelsQuery = useApiQuery<ModelCatalog>(["rag", "models"], "/api/rag/models", {
+    staleTime: Infinity,
+  });
+
+  const knowledge = baseQuery.data ?? null;
+  const documents = docsQuery.data ?? EMPTY_DOCUMENTS;
+  const catalog = modelsQuery.data ?? null;
+  const history = historyQuery.data ?? EMPTY_HISTORY;
+  const [configOverride, setConfig] = useState<KnowledgeConfig | null>(null);
+  const config = configOverride ?? knowledge?.config ?? null;
   const [selectedDocument, setSelectedDocument] = useState<KnowledgeDocument | null>(null);
   const [chunks, setChunks] = useState<KnowledgeChunk[]>([]);
   const [query, setQuery] = useState("");
   const [retrieval, setRetrieval] = useState<RetrievalResponse | null>(null);
-  const [history, setHistory] = useState<RetrievalHistory[]>([]);
-  const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
-  const load = useCallback(async () => {
-    const [base, docs] = await Promise.all([
-      apiGet<KnowledgeBase>(`/api/rag/repositories/${id}`),
-      apiGet<KnowledgeDocument[]>(`/api/rag/repositories/${id}/documents`),
-    ]);
-    setKnowledge(base);
-    setDocuments(docs);
-    setConfig(base.config);
-  }, [id]);
+  const loading = baseQuery.isLoading || docsQuery.isLoading;
+  const queryError = baseQuery.error ?? docsQuery.error ?? historyQuery.error ?? modelsQuery.error;
+  const loadError = queryError
+    ? queryError instanceof Error
+      ? queryError.message
+      : "加载失败"
+    : "";
 
-  // 轮询只拉文档列表（不再重复拉知识库详情与模型目录）。
-  const loadDocuments = useCallback(async () => {
-    const docs = await apiGet<KnowledgeDocument[]>(`/api/rag/repositories/${id}/documents`);
-    setDocuments(docs);
-    return docs;
-  }, [id]);
-
-  const loadHistory = useCallback(() => {
-    apiGet<RetrievalHistory[]>(`/api/rag/repositories/${id}/retrieval-tests`)
-      .then(setHistory)
-      .catch(() => null);
-  }, [id]);
+  async function refreshBaseAndDocs() {
+    await Promise.all([baseQuery.refetch(), docsQuery.refetch()]);
+  }
 
   useEffect(() => {
     const initial = new URLSearchParams(window.location.search).get("tab");
     if (initial === "retrieval" || initial === "settings") setTab(initial);
-    load()
-      .catch((reason: Error) => setError(reason.message))
-      .finally(() => setLoading(false));
-    loadHistory();
-    // 模型目录基本不变，只在进入页面时拉一次。
-    apiGet<ModelCatalog>("/api/rag/models")
-      .then(setCatalog)
-      .catch(() => null);
-  }, [load, loadHistory]);
+  }, []);
 
   const hasActiveDocuments = documents.some(
     (item) => !["completed", "failed"].includes(item.status),
@@ -143,7 +146,8 @@ export default function KnowledgeBaseDetailPage() {
         return;
       }
       try {
-        await loadDocuments();
+        const result = await docsQuery.refetch();
+        if (result.error) throw result.error;
         if (cancelled) return;
         failures = 0;
         delay = 2000;
@@ -163,7 +167,8 @@ export default function KnowledgeBaseDetailPage() {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [hasActiveDocuments, loadDocuments]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasActiveDocuments, docsQuery.refetch]);
 
   function changeTab(next: Tab) {
     setTab(next);
@@ -180,7 +185,7 @@ export default function KnowledgeBaseDetailPage() {
         form.append("file", file);
         await apiUpload<KnowledgeDocument>(`/api/rag/repositories/${id}/documents`, form);
       }
-      await load();
+      await refreshBaseAndDocs();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "上传失败");
     } finally {
@@ -204,8 +209,12 @@ export default function KnowledgeBaseDetailPage() {
   }
 
   async function retry(document: KnowledgeDocument) {
-    await apiPost(`/api/rag/repositories/${id}/documents/${document.id}/retry`, {});
-    await load();
+    try {
+      await apiPost(`/api/rag/repositories/${id}/documents/${document.id}/retry`, {});
+      await refreshBaseAndDocs();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "重试失败");
+    }
   }
 
   async function runRetrieval() {
@@ -225,7 +234,7 @@ export default function KnowledgeBaseDetailPage() {
         },
       );
       setRetrieval(result);
-      loadHistory();
+      void historyQuery.refetch();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "召回测试失败");
     } finally {
@@ -243,7 +252,7 @@ export default function KnowledgeBaseDetailPage() {
       config.embedding_provider !== knowledge.config.embedding_provider;
     try {
       const updated = await apiPatch<KnowledgeBase>(`/api/rag/repositories/${id}/config`, config);
-      setKnowledge(updated);
+      queryClient.setQueryData(["rag", "knowledge", id], updated);
       setConfig(updated.config);
       if (reindexNeeded && updated.chunk_count) {
         await apiPost(`/api/rag/${id}/reindex`, {});
@@ -267,7 +276,7 @@ export default function KnowledgeBaseDetailPage() {
   if (!knowledge || !config)
     return (
       <div className="m-6 border border-red-200 bg-red-50 p-4 text-sm text-red-600">
-        {error || "未找到仓库"}
+        {error || loadError || "未找到仓库"}
       </div>
     );
 
@@ -340,12 +349,19 @@ export default function KnowledgeBaseDetailPage() {
         </aside>
 
         <main className="min-w-0 p-4 sm:p-6">
-          {error ? (
+          {error || loadError ? (
             <div className="mb-4 flex items-center justify-between bg-red-50 px-4 py-3 text-sm text-red-600">
-              <span>{error}</span>
-              <button onClick={() => setError("")} title="关闭">
-                <X className="h-4 w-4" />
-              </button>
+              <span>{error || loadError}</span>
+              {error ? (
+                <button
+                  type="button"
+                  onClick={() => setError("")}
+                  title="关闭"
+                  aria-label="关闭错误提示"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              ) : null}
             </div>
           ) : null}
 
@@ -392,7 +408,10 @@ export default function KnowledgeBaseDetailPage() {
                   <button
                     key={document.id}
                     type="button"
-                    onClick={() => document.status === "completed" && openChunks(document)}
+                    onClick={() => {
+                      if (document.status === "failed") retry(document);
+                      else if (document.status === "completed") openChunks(document);
+                    }}
                     className="grid w-full gap-2 border-b border-stone-200 px-4 py-3 text-left last:border-b-0 hover:bg-stone-100 md:grid-cols-[minmax(220px,1fr)_120px_100px_100px_140px_34px] md:items-center md:gap-3"
                   >
                     <span className="flex min-w-0 items-center gap-2">
@@ -417,11 +436,8 @@ export default function KnowledgeBaseDetailPage() {
                     </span>
                     {document.status === "failed" ? (
                       <span
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          retry(document);
-                        }}
                         title="重试"
+                        aria-hidden="true"
                         className="grid h-7 w-7 place-items-center text-red-600"
                       >
                         <RotateCcw className="h-4 w-4" />
@@ -654,14 +670,12 @@ export default function KnowledgeBaseDetailPage() {
       </div>
 
       {selectedDocument ? (
-        <div
-          className="fixed inset-0 z-50 flex justify-end bg-black/30"
-          onMouseDown={() => setSelectedDocument(null)}
+        <Modal
+          onClose={() => setSelectedDocument(null)}
+          ariaLabel={`文档分段：${selectedDocument.name}`}
+          containerClassName="flex justify-end bg-stone-950/30"
         >
-          <div
-            className="h-full w-full max-w-2xl overflow-y-auto border-l border-line bg-panel-2 shadow-2xl"
-            onMouseDown={(event) => event.stopPropagation()}
-          >
+          <div className="h-full w-full max-w-2xl overflow-y-auto border-l border-line bg-panel-2 shadow-2xl">
             <header className="sticky top-0 z-10 flex items-center gap-3 border-b border-line bg-panel px-5 py-4">
               <FileText className="h-5 w-5 text-accent" />
               <div className="min-w-0 flex-1">
@@ -671,7 +685,9 @@ export default function KnowledgeBaseDetailPage() {
                 </p>
               </div>
               <button
+                type="button"
                 title="关闭"
+                aria-label="关闭文档分段"
                 onClick={() => setSelectedDocument(null)}
                 className="grid h-8 w-8 place-items-center text-faint"
               >
@@ -697,7 +713,7 @@ export default function KnowledgeBaseDetailPage() {
               ) : null}
             </div>
           </div>
-        </div>
+        </Modal>
       ) : null}
     </div>
   );

@@ -1,11 +1,15 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Folder, Trash2 } from "lucide-react";
 
 import { Card, PageTitle, PrimaryButton } from "@/components/ui/card";
-import { apiDelete, apiGet, apiPost } from "@/lib/api";
+import { ErrorBanner } from "@/components/ui/error-banner";
+import { getFriendlyError } from "@/app/home/utils";
+import { apiDelete, apiPost } from "@/lib/api";
 import { API_BASE_URL } from "@/lib/api";
+import { reposQueryKey, useRepos } from "@/lib/queries";
 import type { Repository } from "@/lib/types";
 
 import { DirectoryPicker } from "@/app/home/components/add-project";
@@ -63,9 +67,16 @@ const providers = [
   },
 ];
 
+const EMPTY_REPOS: Repository[] = [];
+
 export default function ReposPage() {
-  const [repos, setRepos] = useState<Repository[]>([]);
+  const queryClient = useQueryClient();
+  const reposQuery = useRepos();
+  const repos = reposQuery.data ?? EMPTY_REPOS;
   const [selectedRepoId, setSelectedRepoId] = useState<string>("");
+  const activeRepoId = repos.some((item) => item.id === selectedRepoId)
+    ? selectedRepoId
+    : (repos[0]?.id ?? "");
   const [source, setSource] = useState<RepoSource>("remote");
   const [provider, setProvider] = useState("github");
   const [owner, setOwner] = useState("");
@@ -90,15 +101,9 @@ export default function ReposPage() {
     ? "例如 D:\\code\\repos，留空则使用默认缓存目录"
     : "例如 ~/code/repos，留空则使用默认缓存目录";
 
-  async function refreshRepos(nextSelectedId?: string) {
-    const items = await apiGet<Repository[]>("/api/repos");
-    setRepos(items);
-    setSelectedRepoId(nextSelectedId || selectedRepoId || items[0]?.id || "");
+  async function refreshRepos() {
+    await queryClient.invalidateQueries({ queryKey: reposQueryKey });
   }
-
-  useEffect(() => {
-    refreshRepos().catch(() => setRepos([]));
-  }, []);
 
   useEffect(() => {
     setIsWindows(/Windows/i.test(navigator.userAgent));
@@ -112,7 +117,7 @@ export default function ReposPage() {
       limit: null,
     });
     setSelectedRepoId(repoId);
-    await refreshRepos(repoId);
+    await refreshRepos();
     return data;
   }
 
@@ -139,7 +144,8 @@ export default function ReposPage() {
         demo_mode: false,
       });
       setResult(JSON.stringify({ connected, sync: connected.sync_details }, null, 2));
-      await refreshRepos(connected.repo_id);
+      setSelectedRepoId(connected.repo_id);
+      await refreshRepos();
     } catch (error) {
       setResult(
         JSON.stringify({ error: error instanceof Error ? error.message : String(error) }, null, 2),
@@ -167,7 +173,8 @@ export default function ReposPage() {
     setSelectedRepoId(repoId);
     const data = await apiPost(`/api/repos/${repoId}/select`, {});
     setResult(JSON.stringify(data, null, 2));
-    await refreshRepos(repoId);
+    setSelectedRepoId(repoId);
+    await refreshRepos();
   }
 
   async function deleteRepo(item: Repository) {
@@ -195,6 +202,12 @@ export default function ReposPage() {
         title="仓库接入"
         description="连接真实 Git 仓库后会立即触发后台同步；生产环境可配置 Webhook 实时触发，并通过定时同步兜底。"
       />
+      {reposQuery.error ? (
+        <ErrorBanner
+          message={`仓库列表加载失败：${getFriendlyError(reposQuery.error)}`}
+          className="mb-4"
+        />
+      ) : null}
 
       <div className="grid gap-4 xl:grid-cols-[1.15fr_0.85fr]">
         <Card>
@@ -371,7 +384,7 @@ export default function ReposPage() {
             {repos.map((item) => (
               <div
                 key={item.id}
-                className={`rounded-lg border p-4 transition ${selectedRepoId === item.id ? "border-sage-700 bg-sage-100" : "border-line bg-panel"}`}
+                className={`rounded-lg border p-4 transition ${activeRepoId === item.id ? "border-sage-700 bg-sage-100" : "border-line bg-panel"}`}
               >
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
@@ -387,7 +400,7 @@ export default function ReposPage() {
                     )}
                   </div>
                   <span className="rounded-full bg-panel px-2.5 py-1 text-xs text-faint">
-                    {selectedRepoId === item.id ? "当前查看" : "已连接"}
+                    {activeRepoId === item.id ? "当前查看" : "已连接"}
                   </span>
                 </div>
                 <p className="mt-3 line-clamp-2 text-sm leading-6 text-muted">

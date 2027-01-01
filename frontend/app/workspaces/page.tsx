@@ -1,10 +1,13 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 
-import { apiGet, apiPost } from "@/lib/api";
-import type { Repository } from "@/lib/types";
 import { Card, PageTitle, PrimaryButton } from "@/components/ui/card";
+import { ErrorBanner } from "@/components/ui/error-banner";
+import { getFriendlyError } from "@/app/home/utils";
+import { apiPost } from "@/lib/api";
+import { useApiQuery, useRepos } from "@/lib/queries";
 
 type Workspace = {
   id: string;
@@ -19,48 +22,47 @@ type MultiRepoReport = {
   repo_summaries: Array<Record<string, unknown>>;
 };
 
+const EMPTY_WORKSPACES: Workspace[] = [];
+
 function toDateInput(date: Date) {
   return date.toISOString().slice(0, 10);
 }
 
 export default function WorkspacesPage() {
+  const queryClient = useQueryClient();
   const today = useMemo(() => new Date(), []);
   const start = useMemo(() => {
     const value = new Date(today);
     value.setDate(value.getDate() - 6);
     return value;
   }, [today]);
-  const [repos, setRepos] = useState<Repository[]>([]);
-  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+
+  const reposQuery = useRepos();
+  const repos = reposQuery.data ?? [];
+  const workspacesQuery = useApiQuery<Workspace[]>(["workspaces"], "/api/workspaces");
+  const workspaces = workspacesQuery.data ?? EMPTY_WORKSPACES;
+
   const [name, setName] = useState("研发团队");
-  const [selectedRepos, setSelectedRepos] = useState<string[]>([]);
+  // null 表示沿用默认选择（前两个仓库），避免在 effect 里同步派生状态。
+  const [selectedRepoIds, setSelectedRepoIds] = useState<string[] | null>(null);
+  const selectedRepos = selectedRepoIds ?? repos.slice(0, 2).map((repo) => repo.id);
   const [workspaceId, setWorkspaceId] = useState("");
+  const effectiveWorkspaceId = workspaceId || workspaces[0]?.id || "";
   const [startDate, setStartDate] = useState(toDateInput(start));
   const [endDate, setEndDate] = useState(toDateInput(today));
   const [report, setReport] = useState<MultiRepoReport | null>(null);
   const [loading, setLoading] = useState(false);
-
-  async function load() {
-    const [repoItems, workspaceItems] = await Promise.all([
-      apiGet<Repository[]>("/api/repos"),
-      apiGet<Workspace[]>("/api/workspaces"),
-    ]);
-    setRepos(repoItems);
-    setWorkspaces(workspaceItems);
-    setSelectedRepos(repoItems.slice(0, 2).map((repo) => repo.id));
-    setWorkspaceId(workspaceItems[0]?.id || "");
-  }
-
-  useEffect(() => {
-    load().catch(() => undefined);
-  }, []);
+  const [error, setError] = useState<string | null>(null);
 
   async function createWorkspace() {
     if (!name.trim()) return;
     setLoading(true);
+    setError(null);
     try {
       await apiPost<Workspace>("/api/workspaces", { name, repo_ids: selectedRepos });
-      await load();
+      await queryClient.invalidateQueries({ queryKey: ["workspaces"] });
+    } catch (reason) {
+      setError(`创建 Workspace 失败：${getFriendlyError(reason)}`);
     } finally {
       setLoading(false);
     }
@@ -68,18 +70,23 @@ export default function WorkspacesPage() {
 
   async function generateReport() {
     setLoading(true);
+    setError(null);
     try {
       const data = await apiPost<MultiRepoReport>("/api/workspaces/multi-repo-report", {
-        workspace_id: workspaceId || undefined,
-        repo_ids: workspaceId ? [] : selectedRepos,
+        workspace_id: effectiveWorkspaceId || undefined,
+        repo_ids: effectiveWorkspaceId ? [] : selectedRepos,
         start_date: startDate,
         end_date: endDate,
       });
       setReport(data);
+    } catch (reason) {
+      setError(`生成多仓库周报失败：${getFriendlyError(reason)}`);
     } finally {
       setLoading(false);
     }
   }
+
+  const loadError = reposQuery.error ?? workspacesQuery.error;
 
   return (
     <>
@@ -87,6 +94,10 @@ export default function WorkspacesPage() {
         title="团队工作区"
         description="把多个仓库聚合成 workspace，生成跨仓库研发周报和风险概览。"
       />
+      {loadError ? (
+        <ErrorBanner message={`加载失败：${getFriendlyError(loadError)}`} className="mb-4" />
+      ) : null}
+      <ErrorBanner message={error} onDismiss={() => setError(null)} className="mb-4" />
       <div className="grid gap-4 lg:grid-cols-[380px_1fr]">
         <Card>
           <label className="text-sm font-medium text-ink">
@@ -107,13 +118,13 @@ export default function WorkspacesPage() {
                 <input
                   type="checkbox"
                   checked={selectedRepos.includes(repo.id)}
-                  onChange={(event) => {
-                    setSelectedRepos((current) =>
+                  onChange={(event) =>
+                    setSelectedRepoIds(
                       event.target.checked
-                        ? [...current, repo.id]
-                        : current.filter((id) => id !== repo.id),
-                    );
-                  }}
+                        ? [...selectedRepos, repo.id]
+                        : selectedRepos.filter((id) => id !== repo.id),
+                    )
+                  }
                 />
                 {repo.full_name}
               </label>
@@ -132,7 +143,7 @@ export default function WorkspacesPage() {
               报表范围
               <select
                 className="mt-2 w-full rounded-md border border-line px-3 py-2"
-                value={workspaceId}
+                value={effectiveWorkspaceId}
                 onChange={(event) => setWorkspaceId(event.target.value)}
               >
                 <option value="">使用上方勾选仓库</option>
@@ -156,7 +167,7 @@ export default function WorkspacesPage() {
               onChange={(event) => setEndDate(event.target.value)}
             />
             <PrimaryButton
-              disabled={loading || (!workspaceId && selectedRepos.length === 0)}
+              disabled={loading || (!effectiveWorkspaceId && selectedRepos.length === 0)}
               onClick={generateReport}
             >
               生成多仓库周报
@@ -176,7 +187,10 @@ export default function WorkspacesPage() {
                   {item.name} · {item.repo_ids.length} 个仓库
                 </div>
               ))}
-              {workspaces.length === 0 && (
+              {workspacesQuery.isLoading && (
+                <div className="text-sm text-faint">加载中...</div>
+              )}
+              {!workspacesQuery.isLoading && workspaces.length === 0 && (
                 <div className="text-sm text-faint">暂无 workspace。</div>
               )}
             </div>

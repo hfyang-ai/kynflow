@@ -1,24 +1,24 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import Link from "next/link";
 import { ArrowRight, BookOpen, Database, FileText, GitBranch, Search } from "lucide-react";
 
-import { apiGet } from "@/lib/api";
+import { getFriendlyError } from "@/app/home/utils";
+import { useApiQuery } from "@/lib/queries";
 import { formatDate, formatNumber, type KnowledgeBase } from "@/lib/rag";
 
-export default function KnowledgeBasesPage() {
-  const [items, setItems] = useState<KnowledgeBase[]>([]);
-  const [query, setQuery] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+const EMPTY_KNOWLEDGE_BASES: KnowledgeBase[] = [];
 
-  useEffect(() => {
-    apiGet<KnowledgeBase[]>("/api/rag/repositories")
-      .then(setItems)
-      .catch((reason: Error) => setError(reason.message))
-      .finally(() => setLoading(false));
-  }, []);
+export default function KnowledgeBasesPage() {
+  const knowledgeQuery = useApiQuery<KnowledgeBase[]>(
+    ["rag", "repositories"],
+    "/api/rag/repositories",
+  );
+  const items = knowledgeQuery.data ?? EMPTY_KNOWLEDGE_BASES;
+  const [query, setQuery] = useState("");
+  const loading = knowledgeQuery.isLoading;
+  const error = knowledgeQuery.error ? getFriendlyError(knowledgeQuery.error) : "";
 
   const visible = items.filter((item) =>
     `${item.name} ${item.description}`.toLowerCase().includes(query.toLowerCase()),

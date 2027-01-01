@@ -1,9 +1,11 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { apiGet, apiPost } from "@/lib/api";
-import type { Repository } from "@/lib/types";
+import { ErrorBanner } from "@/components/ui/error-banner";
+import { getFriendlyError } from "@/app/home/utils";
+import { useApiQuery, useRepos } from "@/lib/queries";
 import { Card, PageTitle, PrimaryButton } from "@/components/ui/card";
 
 type PullRequest = {
@@ -51,44 +53,41 @@ type PrSnapshot = {
   indexed_symbols?: number | null;
 };
 
+const EMPTY_PRS: PullRequest[] = [];
+
 export default function CodeGraphPage() {
-  const [repos, setRepos] = useState<Repository[]>([]);
+  const reposQuery = useRepos();
+  const repos = reposQuery.data ?? [];
   const [repoId, setRepoId] = useState("");
-  const [prs, setPrs] = useState<PullRequest[]>([]);
-  const [prId, setPrId] = useState("");
+  const effectiveRepoId = repoId || repos[0]?.id || "";
+  const prsQuery = useApiQuery<PullRequest[]>(
+    ["repos", effectiveRepoId, "pull-requests"],
+    effectiveRepoId ? `/api/repos/${effectiveRepoId}/pull-requests` : null,
+  );
+  const prs = prsQuery.data ?? EMPTY_PRS;
+  const [prIdState, setPrId] = useState("");
+  const prId = prs.some((item) => item.id === prIdState) ? prIdState : prs[0]?.id || "";
   const [query, setQuery] = useState("");
   const [graph, setGraph] = useState<CodeGraph | null>(null);
   const [snapshot, setSnapshot] = useState<PrSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
-
-  async function loadPrs(id: string) {
-    if (!id) return;
-    const items = await apiGet<PullRequest[]>(`/api/repos/${id}/pull-requests`).catch(() => []);
-    setPrs(items);
-    setPrId(items[0]?.id || "");
-    setSnapshot(null);
-  }
-
-  useEffect(() => {
-    apiGet<Repository[]>("/api/repos")
-      .then((items) => {
-        setRepos(items);
-        setRepoId(items[0]?.id || "");
-        return loadPrs(items[0]?.id || "");
-      })
-      .catch(() => setRepos([]));
-  }, []);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   async function searchGraph(snapshotPrId?: string) {
-    if (!repoId) return;
+    if (!effectiveRepoId) return;
     setLoading(true);
+    setActionError(null);
     try {
       const params = new URLSearchParams({ q: query });
       const activeSnapshotPrId = snapshotPrId ?? (snapshot?.status === "ready" ? prId : "");
       if (activeSnapshotPrId) params.set("pr_id", activeSnapshotPrId);
       setGraph(
-        await apiGet<CodeGraph>(`/api/repos/${repoId}/code-graph/search?${params.toString()}`),
+        await apiGet<CodeGraph>(
+          `/api/repos/${effectiveRepoId}/code-graph/search?${params.toString()}`,
+        ),
       );
+    } catch (error) {
+      setActionError(`检索代码图谱失败：${getFriendlyError(error)}`);
     } finally {
       setLoading(false);
     }
@@ -97,10 +96,13 @@ export default function CodeGraphPage() {
   async function prepareSnapshot() {
     if (!prId) return;
     setLoading(true);
+    setActionError(null);
     try {
       const nextSnapshot = await apiPost<PrSnapshot>(`/api/pull-requests/${prId}/snapshot`, {});
       setSnapshot(nextSnapshot);
       await searchGraph(nextSnapshot.status === "ready" ? prId : undefined);
+    } catch (error) {
+      setActionError(`创建 PR 快照失败：${getFriendlyError(error)}`);
     } finally {
       setLoading(false);
     }
@@ -112,17 +114,29 @@ export default function CodeGraphPage() {
         title="代码图谱"
         description="检索代码 symbol、调用/导入关系，并为 PR 准备独立分支快照。"
       />
+      {reposQuery.error || prsQuery.error ? (
+        <ErrorBanner
+          message={`加载失败：${getFriendlyError(reposQuery.error ?? prsQuery.error)}`}
+          className="mb-4"
+        />
+      ) : null}
+      <ErrorBanner
+        message={actionError}
+        onDismiss={() => setActionError(null)}
+        className="mb-4"
+      />
       <div className="grid gap-4 lg:grid-cols-[380px_1fr]">
         <Card>
           <label className="text-sm font-medium text-ink">
             仓库
             <select
               className="mt-2 w-full rounded-md border border-line px-3 py-2"
-              value={repoId}
+              value={effectiveRepoId}
               onChange={(event) => {
                 setRepoId(event.target.value);
+                setPrId("");
                 setGraph(null);
-                loadPrs(event.target.value);
+                setSnapshot(null);
               }}
             >
               {repos.map((repo) => (

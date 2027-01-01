@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { Card, GhostButton, PageTitle, PrimaryButton } from "@/components/ui/card";
 import { ErrorBanner } from "@/components/ui/error-banner";
-import { apiGet, apiPost } from "@/lib/api";
-import type { Repository } from "@/lib/types";
+import { getFriendlyError } from "@/app/home/utils";
+import { apiPost } from "@/lib/api";
+import { useApiQuery, useRepos } from "@/lib/queries";
 
 type WorkflowRun = {
   id: string;
@@ -20,57 +21,47 @@ type WorkflowRun = {
   }>;
 };
 
+const EMPTY_RUNS: WorkflowRun[] = [];
+
 export default function CIPage() {
-  const [runs, setRuns] = useState<WorkflowRun[]>([]);
-  const [selected, setSelected] = useState<WorkflowRun | null>(null);
+  const reposQuery = useRepos();
+  const firstRepo = reposQuery.data?.[0];
+  const runsQuery = useApiQuery<WorkflowRun[]>(
+    ["repos", firstRepo?.id, "workflow-runs"],
+    firstRepo ? `/api/repos/${firstRepo.id}/workflow-runs` : null,
+  );
+  const runs = runsQuery.data ?? EMPTY_RUNS;
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   // 列表接口只返回摘要，选中后再拉取含 jobs / logs_text 的详情。
-  const [detail, setDetail] = useState<WorkflowRun | null>(null);
+  const selected =
+    runs.find((item) => item.id === selectedId) ??
+    runs.find((item) => item.conclusion === "failure") ??
+    runs[0] ??
+    null;
+  const detailQuery = useApiQuery<WorkflowRun>(
+    ["workflow-runs", selected?.id],
+    selected?.id ? `/api/workflow-runs/${selected.id}` : null,
+  );
+  const runDetail = detailQuery.data ?? selected;
   const [analysis, setAnalysis] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
-  useEffect(() => {
-    apiGet<Repository[]>("/api/repos")
-      .then((repos) => {
-        if (!repos[0]) return;
-        return apiGet<WorkflowRun[]>(`/api/repos/${repos[0].id}/workflow-runs`).then((items) => {
-          setRuns(items);
-          setSelected(items.find((item) => item.conclusion === "failure") ?? items[0] ?? null);
-        });
-      })
-      .catch((reason: unknown) => {
-        setError(reason instanceof Error ? reason.message : "加载 Workflow Runs 失败");
-      });
-  }, []);
-
-  useEffect(() => {
-    if (!selected?.id) {
-      setDetail(null);
-      return;
-    }
-    let cancelled = false;
-    setDetail(null);
-    apiGet<WorkflowRun>(`/api/workflow-runs/${selected.id}`)
-      .then((run) => {
-        if (!cancelled) setDetail(run);
-      })
-      .catch(() => {
-        if (!cancelled) setDetail(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [selected?.id]);
-
-  const runDetail = detail ?? selected;
+  const loadError =
+    reposQuery.error ?? runsQuery.error ?? (selectedId ? detailQuery.error : null);
 
   async function analyze() {
-    if (!selected) return;
-    setError(null);
+    if (!selected || analyzing) return;
+    setAnalysis("");
+    setActionError(null);
+    setAnalyzing(true);
     try {
       const data = await apiPost(`/api/workflow-runs/${selected.id}/analyze`, {});
       setAnalysis(JSON.stringify(data, null, 2));
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "CI 分析失败");
+      setActionError(`CI 分析失败：${getFriendlyError(reason)}`);
+    } finally {
+      setAnalyzing(false);
     }
   }
 
@@ -80,7 +71,14 @@ export default function CIPage() {
         title="CI Debug 分析"
         description="聚合 GitHub Actions 运行状态和失败日志，生成失败归因、排查步骤和相关风险提示。"
       />
-      {error && <ErrorBanner message={error} onDismiss={() => setError(null)} className="mb-4" />}
+      {loadError ? (
+        <ErrorBanner message={`加载失败：${getFriendlyError(loadError)}`} className="mb-4" />
+      ) : null}
+      <ErrorBanner
+        message={actionError}
+        onDismiss={() => setActionError(null)}
+        className="mb-4"
+      />
       <div className="grid gap-4 lg:grid-cols-[380px_1fr]">
         <Card>
           <div className="flex items-center justify-between">
@@ -90,10 +88,13 @@ export default function CIPage() {
             </span>
           </div>
           <div className="mt-4 space-y-2">
+            {runsQuery.isLoading ? (
+              <div className="py-6 text-center text-sm text-faint">加载中...</div>
+            ) : null}
             {runs.map((run) => (
               <GhostButton
                 key={run.id}
-                onClick={() => setSelected(run)}
+                onClick={() => setSelectedId(run.id)}
                 className={
                   selected?.id === run.id ? "border-sage-700 bg-sage-100 text-accent" : ""
                 }
@@ -113,6 +114,9 @@ export default function CIPage() {
 
         <Card>
           <h2 className="font-semibold text-ink">排查建议</h2>
+          {detailQuery.isLoading ? (
+            <div className="mt-3 text-xs text-faint">正在加载失败日志...</div>
+          ) : null}
           {(runDetail?.jobs?.length ?? 0) > 0 && (
             <div className="mt-3 rounded-md border border-line bg-panel p-3 text-xs leading-5 text-ink">
               <div className="font-medium text-ink">失败 Job</div>
@@ -140,8 +144,8 @@ export default function CIPage() {
               {runDetail.logs_text}
             </pre>
           )}
-          <PrimaryButton onClick={analyze} disabled={!selected} className="mt-4">
-            分析失败原因
+          <PrimaryButton onClick={analyze} disabled={!selected || analyzing} className="mt-4">
+            {analyzing ? "分析中..." : "分析失败原因"}
           </PrimaryButton>
           {analysis && (
             <pre className="mt-4 max-h-[520px] overflow-auto rounded-md border border-stone-200 bg-stone-100 p-4 text-xs text-ink">

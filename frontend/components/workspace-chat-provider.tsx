@@ -5,6 +5,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type Dispatch,
@@ -59,10 +60,14 @@ type WorkspaceChatContextValue = {
   conversationMap: Record<string, ProjectConversation[]>;
   selectedConversationId: string;
   expandedRepoIds: Record<string, boolean>;
-  messages: ChatMessage[];
+  // 消息流单独拆出一个 context：流式回答高频更新时只重渲染消息列表，
+  // 不让整页（含侧栏、总览、Workspace 面板）跟着重渲染。
   loading: boolean;
   // 仓库列表加载失败信息（区分「真的没有项目」与「后端不可用」）
   reposError: string | null;
+  // 会话/项目操作的背景失败提示（供工作台显示，可手动清除）
+  actionError: string | null;
+  clearActionError: () => void;
   // 派生值
   selectedRepo: Repository | undefined;
   selectedRepoConversations: ProjectConversation[];
@@ -94,6 +99,30 @@ type WorkspaceChatContextValue = {
 
 const WorkspaceChatContext = createContext<WorkspaceChatContextValue | null>(null);
 
+type WorkspaceChatActions = Pick<
+  WorkspaceChatContextValue,
+  | "loadRepos"
+  | "loadRepoConversations"
+  | "loadChatHistory"
+  | "selectProject"
+  | "selectConversation"
+  | "addConversation"
+  | "removeConversation"
+  | "askAgent"
+  | "createWorkflowPlan"
+  | "executeWorkflowPlan"
+  | "stopAgentResponse"
+  | "interject"
+  | "registerDeps"
+>;
+
+type WorkspaceMessagesValue = {
+  messages: ChatMessage[];
+  setMessages: Dispatch<SetStateAction<ChatMessage[]>>;
+};
+
+const WorkspaceMessagesContext = createContext<WorkspaceMessagesValue | null>(null);
+
 export function useWorkspaceChat(): WorkspaceChatContextValue {
   const ctx = useContext(WorkspaceChatContext);
   if (!ctx) {
@@ -102,6 +131,17 @@ export function useWorkspaceChat(): WorkspaceChatContextValue {
   return ctx;
 }
 
+export function useWorkspaceMessages(): WorkspaceMessagesValue {
+  const ctx = useContext(WorkspaceMessagesContext);
+  if (!ctx) {
+    throw new Error("useWorkspaceMessages must be used within WorkspaceChatProvider");
+  }
+  return ctx;
+}
+
+/** 流式 delta 合并窗口：一个窗口内到达的所有 token 合并成一次 setMessages。 */
+const DELTA_FLUSH_INTERVAL_MS = 50;
+const EMPTY_CONVERSATIONS: ProjectConversation[] = [];
 const EMPTY_REPOS: Repository[] = [];
 const SELECTED_REPO_STORAGE_KEY = "kynflow.selectedRepoId";
 const SELECTED_CONVERSATION_STORAGE_KEY = "kynflow.selectedConversationId";
@@ -134,6 +174,8 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
   const [expandedRepoIds, setExpandedRepoIds] = useState<Record<string, boolean>>({});
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loading, setLoading] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const clearActionError = useCallback(() => setActionError(null), []);
 
   const streamAbortRef = useRef<AbortController | null>(null);
   const streamTargetRef = useRef<{ repoId: string; conversationId: string } | null>(null);
@@ -141,9 +183,63 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
   const depsRef = useRef<WorkspaceChatDeps>({ teamMembers: [], memoryNotes: [] });
   // 执行中插话排队：分类为 queue 的插话先存这里，当前任务结束后依次自动发起。
   const pendingInterjectionsRef = useRef<string[]>([]);
+  // 流式 delta 缓冲区：token 先落 ref，按固定窗口合并后再一次性写入 messages。
+  const pendingDeltaRef = useRef<{ id: string; text: string } | null>(null);
+  const deltaTimerRef = useRef<number | null>(null);
+
+  const discardPendingDelta = useCallback(() => {
+    if (deltaTimerRef.current !== null) {
+      window.clearTimeout(deltaTimerRef.current);
+      deltaTimerRef.current = null;
+    }
+    pendingDeltaRef.current = null;
+  }, []);
+
+  const flushPendingDelta = useCallback(() => {
+    if (deltaTimerRef.current !== null) {
+      window.clearTimeout(deltaTimerRef.current);
+      deltaTimerRef.current = null;
+    }
+    const pending = pendingDeltaRef.current;
+    pendingDeltaRef.current = null;
+    if (!pending || !pending.text) return;
+    setMessages((items) =>
+      items.map((item) =>
+        item.id === pending.id
+          ? { ...item, content: item.content + pending.text, responsePending: true }
+          : item,
+      ),
+    );
+  }, []);
+
+  const queueDelta = useCallback(
+    (assistantId: string, chunk: string) => {
+      const pending = pendingDeltaRef.current;
+      if (pending && pending.id !== assistantId) {
+        // 理论上同一时刻只有一个流在跑；防御性地先落盘旧目标。
+        flushPendingDelta();
+      }
+      if (pendingDeltaRef.current && pendingDeltaRef.current.id === assistantId) {
+        pendingDeltaRef.current.text += chunk;
+      } else {
+        pendingDeltaRef.current = { id: assistantId, text: chunk };
+      }
+      if (deltaTimerRef.current === null) {
+        deltaTimerRef.current = window.setTimeout(() => {
+          deltaTimerRef.current = null;
+          flushPendingDelta();
+        }, DELTA_FLUSH_INTERVAL_MS);
+      }
+    },
+    [flushPendingDelta],
+  );
+
+  useEffect(() => discardPendingDelta, [discardPendingDelta]);
 
   const selectedRepo = repos.find((repo) => repo.id === selectedRepoId) ?? repos[0];
-  const selectedRepoConversations = selectedRepo ? (conversationMap[selectedRepo.id] ?? []) : [];
+  const selectedRepoConversations = selectedRepo
+    ? (conversationMap[selectedRepo.id] ?? EMPTY_CONVERSATIONS)
+    : EMPTY_CONVERSATIONS;
   const isDraftConversation = isDraftConversationId(selectedConversationId);
   const selectedConversation = isDraftConversation
     ? undefined
@@ -179,7 +275,7 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
   async function loadRepoConversations(repoId: string) {
     const conversations = await apiGet<ProjectConversation[]>(
       `/api/repos/${repoId}/conversations`,
-    ).catch(() => []);
+    );
     setConversationMap((items) => ({ ...items, [repoId]: conversations }));
     return conversations;
   }
@@ -261,6 +357,15 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
     };
   }
 
+  async function safeEnsureActiveConversation(initialMessage: string) {
+    try {
+      return await ensureActiveConversation(initialMessage);
+    } catch (error) {
+      setActionError(`创建会话失败：${getFriendlyError(error)}`);
+      return null;
+    }
+  }
+
   async function ensureActiveConversation(initialMessage: string) {
     if (!selectedRepo) return null;
     let activeConversation = selectedConversation;
@@ -296,7 +401,10 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
       void apiPost("/api/chat/stop", {
         repo_id: target.repoId,
         conversation_id: target.conversationId,
-      }).catch(() => {});
+      }).catch((error: unknown) => {
+        // 本地流已中止，停止指令仅影响后端任务清理；失败记录到控制台不打断用户。
+        console.warn("停止指令未能送达后端", error);
+      });
     }
   }
 
@@ -317,7 +425,9 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
         message: trimmed,
       });
       kind = res.kind ?? "queue";
-    } catch {
+    } catch (error) {
+      // 插话分类失败时退回最保守的「排队」语义，并留下日志便于排查。
+      console.warn("插话分类失败，按排队处理", error);
       kind = "queue";
     }
     if (kind === "cancel") {
@@ -392,7 +502,7 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
   async function askAgent(text: string) {
     const trimmedText = text.trim();
     if (!selectedRepo || !trimmedText) return;
-    const activeConversation = await ensureActiveConversation(trimmedText);
+    const activeConversation = await safeEnsureActiveConversation(trimmedText);
     if (!activeConversation) return;
 
     const userMessage: ChatMessage = {
@@ -460,17 +570,14 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
           if (event === "delta") {
             const data = rawData as ChatStreamDelta;
             if (!data.content) return;
-            setMessages((items) =>
-              items.map((item) =>
-                item.id === assistantId
-                  ? { ...item, content: item.content + data.content, responsePending: true }
-                  : item,
-              ),
-            );
+            // 不在每个 token 上直接 setMessages：先进缓冲，按窗口合并后统一 flush。
+            queueDelta(assistantId, data.content);
             return;
           }
           if (event === "final") {
             const data = rawData as ChatStreamFinal;
+            // final 携带完整回答，缓冲里未落盘的增量直接丢弃，避免定时器在 final 之后回填。
+            discardPendingDelta();
             setMessages((items) =>
               items.map((item) =>
                 item.id === assistantId
@@ -496,12 +603,16 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
               const onWeeklyReport = depsRef.current.onWeeklyReport;
               if (onWeeklyReport) void onWeeklyReport(selectedRepo.id);
             }
-            void loadRepoConversations(selectedRepo.id);
+            void loadRepoConversations(selectedRepo.id).catch((error: unknown) => {
+              setActionError(`刷新会话列表失败：${getFriendlyError(error)}`);
+            });
           }
         },
         { signal: abortController.signal },
       );
     } catch (error) {
+      // 先落盘已收到的增量，再写停止/错误文案，保证用户看到的是完整已生成内容。
+      flushPendingDelta();
       if (isAbortError(error)) {
         markAssistantStopped(assistantId);
         return;
@@ -519,6 +630,8 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
         ),
       );
     } finally {
+      // 流可能没有 final 事件就结束：确保缓冲中的增量落盘。
+      flushPendingDelta();
       setMessages((items) =>
         items.map((item) =>
           item.id === assistantId
@@ -544,7 +657,7 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
   async function createWorkflowPlan(text: string) {
     const trimmedText = text.trim();
     if (!selectedRepo || !trimmedText) return;
-    const activeConversation = await ensureActiveConversation(trimmedText);
+    const activeConversation = await safeEnsureActiveConversation(trimmedText);
     if (!activeConversation) return;
 
     const userMessage: ChatMessage = {
@@ -592,7 +705,9 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
             : item,
         ),
       );
-      void loadRepoConversations(selectedRepo.id);
+      void loadRepoConversations(selectedRepo.id).catch((error: unknown) => {
+        setActionError(`刷新会话列表失败：${getFriendlyError(error)}`);
+      });
     } catch (error) {
       setMessages((items) =>
         items.map((item) =>
@@ -618,7 +733,7 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
     const workflowPlan = planMessage?.workflowPlan;
     const sourceMessage = planMessage?.planSourceMessage;
     if (!workflowPlan || !sourceMessage) return;
-    const activeConversation = await ensureActiveConversation(sourceMessage);
+    const activeConversation = await safeEnsureActiveConversation(sourceMessage);
     if (!activeConversation) return;
 
     const chatHistory = recentChatHistory();
@@ -672,17 +787,12 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
           if (event === "delta") {
             const data = rawData as ChatStreamDelta;
             if (!data.content) return;
-            setMessages((items) =>
-              items.map((item) =>
-                item.id === messageId
-                  ? { ...item, content: item.content + data.content, responsePending: true }
-                  : item,
-              ),
-            );
+            queueDelta(messageId, data.content);
             return;
           }
           if (event === "final") {
             const data = rawData as ChatStreamFinal;
+            discardPendingDelta();
             setMessages((items) =>
               items.map((item) =>
                 item.id === messageId
@@ -700,12 +810,15 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
                   : item,
               ),
             );
-            void loadRepoConversations(selectedRepo.id);
+            void loadRepoConversations(selectedRepo.id).catch((error: unknown) => {
+              setActionError(`刷新会话列表失败：${getFriendlyError(error)}`);
+            });
           }
         },
         { signal: abortController.signal },
       );
     } catch (error) {
+      flushPendingDelta();
       if (isAbortError(error)) {
         markAssistantStopped(messageId);
         return;
@@ -724,6 +837,7 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
         ),
       );
     } finally {
+      flushPendingDelta();
       setMessages((items) =>
         items.map((item) =>
           item.id === messageId ? { ...item, traceCollapsed: true, responsePending: false } : item,
@@ -814,11 +928,15 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
     if (isDraftConversation) return;
     const conversations = conversationMap[selectedRepo.id] ?? [];
     if (conversations.length === 0) {
-      loadRepoConversations(selectedRepo.id).then((items) => {
-        setSelectedConversationId((current) =>
-          items.some((item) => item.id === current) ? current : items[0]?.id || "",
-        );
-      });
+      loadRepoConversations(selectedRepo.id)
+        .then((items) => {
+          setSelectedConversationId((current) =>
+            items.some((item) => item.id === current) ? current : items[0]?.id || "",
+          );
+        })
+        .catch((error: unknown) => {
+          setActionError(`加载会话列表失败：${getFriendlyError(error)}`);
+        });
       return;
     }
     if (!conversations.some((item) => item.id === selectedConversationId)) {
@@ -835,32 +953,18 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
       return;
     }
     if (selectedRepo?.id && selectedConversation?.id) {
-      loadChatHistory(selectedRepo, selectedConversation).catch(() =>
-        setMessages([welcomeMessage(selectedRepo, selectedConversation)]),
-      );
+      loadChatHistory(selectedRepo, selectedConversation).catch((error: unknown) => {
+        setMessages([welcomeMessage(selectedRepo, selectedConversation)]);
+        setActionError(`聊天记录加载失败：${getFriendlyError(error)}`);
+      });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedRepo?.id, selectedConversation?.id, isDraftConversation]);
 
-  const value: WorkspaceChatContextValue = {
-    repos,
-    selectedRepoId,
-    conversationMap,
-    selectedConversationId,
-    expandedRepoIds,
-    messages,
-    loading,
-    reposError,
-    selectedRepo,
-    selectedRepoConversations,
-    selectedConversation,
-    isDraftConversation,
-    setRepos,
-    setSelectedRepoId,
-    setConversationMap,
-    setSelectedConversationId,
-    setExpandedRepoIds,
-    setMessages,
+  // 方法通过 ref 代理保持稳定引用：provider 自身每次渲染（messages 变化）都不会改变
+  // 方法身份，从而让下面的 context value 能真正命中 useMemo，避免整页跟着消息流重渲染。
+  const actionsRef = useRef<WorkspaceChatActions | null>(null);
+  actionsRef.current = {
     loadRepos,
     loadRepoConversations,
     loadChatHistory,
@@ -875,6 +979,80 @@ export function WorkspaceChatProvider({ children }: { children: ReactNode }) {
     interject,
     registerDeps,
   };
+  const actions = useMemo<WorkspaceChatActions>(
+    () => ({
+      loadRepos: () => actionsRef.current!.loadRepos(),
+      loadRepoConversations: (repoId) => actionsRef.current!.loadRepoConversations(repoId),
+      loadChatHistory: (repo, conversation) =>
+        actionsRef.current!.loadChatHistory(repo, conversation),
+      selectProject: (repo) => actionsRef.current!.selectProject(repo),
+      selectConversation: (repo, conversation) =>
+        actionsRef.current!.selectConversation(repo, conversation),
+      addConversation: (repo) => actionsRef.current!.addConversation(repo),
+      removeConversation: (repo, conversation) =>
+        actionsRef.current!.removeConversation(repo, conversation),
+      askAgent: (text) => actionsRef.current!.askAgent(text),
+      createWorkflowPlan: (text) => actionsRef.current!.createWorkflowPlan(text),
+      executeWorkflowPlan: (messageId) => actionsRef.current!.executeWorkflowPlan(messageId),
+      stopAgentResponse: () => actionsRef.current!.stopAgentResponse(),
+      interject: (text) => actionsRef.current!.interject(text),
+      registerDeps: (deps) => actionsRef.current!.registerDeps(deps),
+    }),
+    [],
+  );
 
-  return <WorkspaceChatContext.Provider value={value}>{children}</WorkspaceChatContext.Provider>;
+  const value = useMemo<WorkspaceChatContextValue>(
+    () => ({
+      repos,
+      selectedRepoId,
+      conversationMap,
+      selectedConversationId,
+      expandedRepoIds,
+      loading,
+      reposError,
+      actionError,
+      clearActionError,
+      selectedRepo,
+      selectedRepoConversations,
+      selectedConversation,
+      isDraftConversation,
+      setRepos,
+      setSelectedRepoId,
+      setConversationMap,
+      setSelectedConversationId,
+      setExpandedRepoIds,
+      setMessages,
+      ...actions,
+    }),
+    [
+      repos,
+      selectedRepoId,
+      conversationMap,
+      selectedConversationId,
+      expandedRepoIds,
+      loading,
+      reposError,
+      actionError,
+      clearActionError,
+      selectedRepo,
+      selectedRepoConversations,
+      selectedConversation,
+      isDraftConversation,
+      setRepos,
+      actions,
+    ],
+  );
+
+  const messagesValue = useMemo<WorkspaceMessagesValue>(
+    () => ({ messages, setMessages }),
+    [messages],
+  );
+
+  return (
+    <WorkspaceChatContext.Provider value={value}>
+      <WorkspaceMessagesContext.Provider value={messagesValue}>
+        {children}
+      </WorkspaceMessagesContext.Provider>
+    </WorkspaceChatContext.Provider>
+  );
 }

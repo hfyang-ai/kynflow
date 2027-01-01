@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -18,7 +19,10 @@ import {
 } from "lucide-react";
 
 import { PageTitle, PrimaryButton } from "@/components/ui/card";
+import { ErrorBanner } from "@/components/ui/error-banner";
+import { getFriendlyError } from "@/app/home/utils";
 import { apiGet, apiPost } from "@/lib/api";
+import { useApiQuery, useRepos } from "@/lib/queries";
 import type { Repository } from "@/lib/types";
 
 type MetricDetail = {
@@ -223,14 +227,35 @@ const DIAGNOSIS_LABELS: Record<string, string> = {
   agent_goal: "任务未完成",
 };
 
+const EMPTY_REPOS: Repository[] = [];
+const EMPTY_SUITES: EvalSuite[] = [];
+const EMPTY_HISTORY: EvalHistoryItem[] = [];
+
 export default function EvalsPage() {
-  const [repos, setRepos] = useState<Repository[]>([]);
+  const queryClient = useQueryClient();
+  const reposQuery = useRepos();
+  const repos = reposQuery.data ?? EMPTY_REPOS;
   const [repoId, setRepoId] = useState("");
-  const [suites, setSuites] = useState<EvalSuite[]>([]);
+  const effectiveRepoId = repoId || repos[0]?.id || "";
+  const suitesQuery = useApiQuery<EvalSuite[]>(
+    ["evals", "suites", effectiveRepoId],
+    effectiveRepoId
+      ? `/api/evals/suites?repo_id=${encodeURIComponent(effectiveRepoId)}`
+      : null,
+  );
+  const historyQuery = useApiQuery<EvalHistoryItem[]>(
+    ["evals", "history", effectiveRepoId],
+    effectiveRepoId
+      ? `/api/evals?repo_id=${encodeURIComponent(effectiveRepoId)}&limit=50`
+      : null,
+  );
+  const suites = suitesQuery.data ?? EMPTY_SUITES;
+  const history = historyQuery.data ?? EMPTY_HISTORY;
+  const loadError = reposQuery.error ?? suitesQuery.error ?? historyQuery.error;
+
   const [suiteId, setSuiteId] = useState("");
   const [topK, setTopK] = useState(5);
   const [result, setResult] = useState<EvalResponse | null>(null);
-  const [history, setHistory] = useState<EvalHistoryItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [activeEvalId, setActiveEvalId] = useState("");
   const [error, setError] = useState("");
@@ -239,55 +264,52 @@ export default function EvalsPage() {
   const [baselineId, setBaselineId] = useState("");
   const [comparison, setComparison] = useState<EvalComparison | null>(null);
   const [comparing, setComparing] = useState(false);
+  const hydratedRepoRef = useRef("");
 
-  const loadHistory = useCallback(async (targetRepoId?: string) => {
-    const suffix = targetRepoId
-      ? `?repo_id=${encodeURIComponent(targetRepoId)}&limit=50`
-      : "?limit=50";
-    const items = await apiGet<EvalHistoryItem[]>(`/api/evals${suffix}`).catch(() => []);
-    setHistory(items);
-    return items;
-  }, []);
-
+  // 切换仓库时清空上一个仓库的提示与对比状态，并允许重新从查询结果恢复默认选中项。
   useEffect(() => {
-    apiGet<Repository[]>("/api/repos")
-      .then((items) => {
-        setRepos(items);
-        setRepoId(items[0]?.id || "");
-      })
-      .catch(() => setRepos([]));
-  }, []);
-
-  useEffect(() => {
-    if (!repoId) return;
+    if (!effectiveRepoId) return;
     setError("");
     setNotice("");
     setDraftId("");
     setComparison(null);
-    Promise.all([
-      apiGet<EvalSuite[]>(`/api/evals/suites?repo_id=${encodeURIComponent(repoId)}`).catch(
-        () => [],
-      ),
-      loadHistory(repoId),
-    ]).then(([suiteItems, historyItems]) => {
-      setSuites(suiteItems);
-      const recommended =
-        suiteItems.find((item) => item.recommended && item.ready) ||
-        suiteItems.find((item) => item.ready);
-      setSuiteId(recommended?.id || "");
-      const active = historyItems.find((item) =>
-        ACTIVE_STATUSES.has(item.result.status || item.status),
-      );
-      const latest = active || historyItems[0];
-      if (latest) {
-        setResult({ eval_id: latest.eval_id, status: latest.status, result: latest.result });
-      }
-      if (active) {
-        setActiveEvalId(active.eval_id);
-        setLoading(true);
-      }
-    });
-  }, [repoId, loadHistory]);
+    setBaselineId("");
+    hydratedRepoRef.current = "";
+  }, [effectiveRepoId]);
+
+  // 每个仓库只在数据首次到达时恢复一次默认评测集与最近一次评测结果，
+  // 之后的后台刷新（轮询结束、运行后 refetch）不再覆盖用户当前查看的结果。
+  useEffect(() => {
+    if (!effectiveRepoId || hydratedRepoRef.current === effectiveRepoId) return;
+    if (suitesQuery.isLoading || historyQuery.isLoading) return;
+    if (!suitesQuery.data && !historyQuery.data) return;
+    hydratedRepoRef.current = effectiveRepoId;
+
+    const suiteItems = suitesQuery.data ?? EMPTY_SUITES;
+    const recommended =
+      suiteItems.find((item) => item.recommended && item.ready) ||
+      suiteItems.find((item) => item.ready);
+    setSuiteId(recommended?.id || "");
+
+    const historyItems = historyQuery.data ?? EMPTY_HISTORY;
+    const active = historyItems.find((item) =>
+      ACTIVE_STATUSES.has(item.result.status || item.status),
+    );
+    const latest = active || historyItems[0];
+    setResult(
+      latest ? { eval_id: latest.eval_id, status: latest.status, result: latest.result } : null,
+    );
+    if (active) {
+      setActiveEvalId(active.eval_id);
+      setLoading(true);
+    }
+  }, [
+    effectiveRepoId,
+    suitesQuery.data,
+    suitesQuery.isLoading,
+    historyQuery.data,
+    historyQuery.isLoading,
+  ]);
 
   useEffect(() => {
     if (!activeEvalId) return;
@@ -308,7 +330,7 @@ export default function EvalsPage() {
         }
         setLoading(false);
         setActiveEvalId("");
-        await loadHistory(data.result.target?.repo_id || repoId);
+        await queryClient.invalidateQueries({ queryKey: ["evals", "history"] });
       } catch (reason) {
         if (cancelled) return;
         failures += 1;
@@ -329,7 +351,7 @@ export default function EvalsPage() {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [activeEvalId, loadHistory, repoId]);
+  }, [activeEvalId, queryClient]);
 
   const selectedSuite = suites.find((item) => item.id === suiteId);
   const status = result?.result.status || result?.status;
@@ -373,7 +395,7 @@ export default function EvalsPage() {
   }
 
   async function runEval() {
-    if (!repoId || !suiteId) {
+    if (!effectiveRepoId || !suiteId) {
       setError("请先选择仓库和评测集。");
       return;
     }
@@ -384,13 +406,13 @@ export default function EvalsPage() {
     try {
       const data = await apiPost<EvalResponse>("/api/evals/rag/run", {
         name: `${suiteId}-${new Date().toISOString().slice(0, 19)}`,
-        repo_id: repoId,
+        repo_id: effectiveRepoId,
         suite_id: suiteId,
         run_judge: true,
         top_k: topK,
       });
       beginJob(data, "固定评测任务已提交。");
-      await loadHistory(repoId);
+      await queryClient.invalidateQueries({ queryKey: ["evals", "history"] });
     } catch (reason) {
       setLoading(false);
       setError(reason instanceof Error ? reason.message : "RAGAS 评测运行失败");
@@ -449,6 +471,10 @@ export default function EvalsPage() {
         description="使用固定评测集运行真实 ChatAgent，定位检索、生成和 Judge 问题，并完成重评分与回归对比。"
       />
 
+      {loadError ? (
+        <ErrorBanner message={`加载失败：${getFriendlyError(loadError)}`} className="mb-4" />
+      ) : null}
+
       <section className="grid gap-4 lg:grid-cols-[360px_minmax(0,1fr)]">
         <div className="rounded-md border border-line bg-panel p-5">
           <div className="flex items-center gap-2 text-sm font-semibold text-ink">
@@ -459,7 +485,7 @@ export default function EvalsPage() {
             仓库知识上下文
             <select
               className="mt-2 w-full rounded-md border border-line bg-panel px-3 py-2 outline-none focus:border-sage-600 focus:ring-2 focus:ring-sage-100"
-              value={repoId}
+              value={effectiveRepoId}
               onChange={(event) => setRepoId(event.target.value)}
             >
               <option value="">请选择仓库</option>
@@ -542,7 +568,7 @@ export default function EvalsPage() {
 
           <PrimaryButton
             onClick={runEval}
-            disabled={loading || !repoId || !suiteId || selectedSuite?.ready === false}
+            disabled={loading || !effectiveRepoId || !suiteId || selectedSuite?.ready === false}
             className="mt-6 w-full gap-2"
           >
             {loading ? (
@@ -743,30 +769,49 @@ export default function EvalsPage() {
               </tr>
             </thead>
             <tbody>
+              {historyQuery.isLoading && (
+                <tr>
+                  <td colSpan={8} className="py-6 text-center text-sm text-faint">
+                    历史评测加载中...
+                  </td>
+                </tr>
+              )}
               {history.map((item) => {
                 const metrics = item.metrics || {};
                 const itemStatus = item.result.status || item.status;
+                const selectRow = () => {
+                  setResult({
+                    eval_id: item.eval_id,
+                    status: item.status,
+                    result: item.result,
+                  });
+                  setComparison(null);
+                  setBaselineId("");
+                  setNotice("");
+                  setDraftId("");
+                  if (ACTIVE_STATUSES.has(itemStatus)) {
+                    setActiveEvalId(item.eval_id);
+                    setLoading(true);
+                  }
+                };
                 return (
                   <tr
                     key={item.eval_id}
                     className="cursor-pointer border-b border-line/70 transition hover:bg-panel"
-                    onClick={() => {
-                      setResult({
-                        eval_id: item.eval_id,
-                        status: item.status,
-                        result: item.result,
-                      });
-                      setComparison(null);
-                      setBaselineId("");
-                      setNotice("");
-                      setDraftId("");
-                      if (ACTIVE_STATUSES.has(itemStatus)) {
-                        setActiveEvalId(item.eval_id);
-                        setLoading(true);
-                      }
-                    }}
+                    onClick={selectRow}
                   >
-                    <td className="py-3 font-medium text-ink">{item.name}</td>
+                    <td className="py-3 font-medium text-ink">
+                      <button
+                        type="button"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          selectRow();
+                        }}
+                        className="rounded-sm text-left font-medium text-ink focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                      >
+                        {item.name}
+                      </button>
+                    </td>
                     <td className="py-3 text-muted">
                       {item.result.evaluation_set?.label || "旧版/未记录"}
                     </td>
@@ -797,7 +842,7 @@ export default function EvalsPage() {
               })}
             </tbody>
           </table>
-          {history.length === 0 && (
+          {!historyQuery.isLoading && history.length === 0 && (
             <div className="py-6 text-sm text-faint">当前仓库暂无 RAGAS Eval。</div>
           )}
         </div>

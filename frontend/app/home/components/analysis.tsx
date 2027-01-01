@@ -12,6 +12,7 @@ import type {
   PullRequest,
   WorkflowRun,
 } from "../types";
+import { Modal } from "@/components/ui/modal";
 import { MarkdownMessage } from "./chat";
 
 export function IssueAnalysisOverlay({
@@ -45,7 +46,11 @@ export function IssueAnalysisOverlay({
   }, [traceItems]);
 
   return (
-    <div className="absolute inset-0 z-50 grid grid-cols-1 items-center gap-3 bg-stone-950/35 p-4 backdrop-blur-sm xl:grid-cols-[280px_minmax(0,1fr)] xl:p-6">
+    <Modal
+      onClose={onClose}
+      ariaLabel={`Issue 分析 #${issue.number}`}
+      containerClassName="grid grid-cols-1 items-center gap-3 bg-stone-950/35 p-4 backdrop-blur-sm xl:grid-cols-[280px_minmax(0,1fr)] xl:p-6"
+    >
       <aside className="order-2 flex max-h-[28vh] min-h-0 flex-col overflow-hidden rounded-lg border border-sage-700 bg-panel/95 shadow-xl xl:order-1 xl:h-[86vh] xl:max-h-[86vh]">
         <div className="border-b border-line px-4 py-3">
           <div className="text-[11px] font-semibold uppercase tracking-[0.16em] text-accent">
@@ -90,8 +95,6 @@ export function IssueAnalysisOverlay({
       </aside>
 
       <div
-        role="dialog"
-        aria-modal="true"
         className="order-1 flex max-h-[86vh] min-h-0 w-full flex-col overflow-hidden rounded-lg border border-line bg-panel shadow-2xl xl:order-2"
       >
         <div className="flex items-start justify-between gap-4 border-b border-line px-5 py-4">
@@ -117,6 +120,7 @@ export function IssueAnalysisOverlay({
               onClick={onClose}
               className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-line bg-panel text-faint transition hover:bg-panel"
               title="关闭"
+              aria-label="关闭"
             >
               <X className="h-4 w-4" />
             </button>
@@ -230,7 +234,7 @@ export function IssueAnalysisOverlay({
           )}
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }
 
@@ -317,7 +321,11 @@ export function PRAnalysisOverlay({
   onClose: () => void;
 }) {
   return (
-    <div className="absolute inset-0 z-50 grid grid-cols-1 items-center gap-3 bg-stone-950/35 p-4 backdrop-blur-sm xl:grid-cols-[280px_minmax(0,1fr)] xl:p-6">
+    <Modal
+      onClose={onClose}
+      ariaLabel={`PR 分析 #${pr.number}`}
+      containerClassName="grid grid-cols-1 items-center gap-3 bg-stone-950/35 p-4 backdrop-blur-sm xl:grid-cols-[280px_minmax(0,1fr)] xl:p-6"
+    >
       <AgentTraceAside
         eyebrow="Plan & Execute"
         title="PR Review 过程"
@@ -327,8 +335,6 @@ export function PRAnalysisOverlay({
       />
 
       <div
-        role="dialog"
-        aria-modal="true"
         className="order-1 flex max-h-[86vh] min-h-0 w-full flex-col overflow-hidden rounded-lg border border-line bg-panel shadow-2xl xl:order-2"
       >
         <div className="flex items-start justify-between gap-4 border-b border-line px-5 py-4">
@@ -354,6 +360,7 @@ export function PRAnalysisOverlay({
               onClick={onClose}
               className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-line bg-panel text-faint transition hover:bg-panel"
               title="关闭"
+              aria-label="关闭"
             >
               <X className="h-4 w-4" />
             </button>
@@ -468,7 +475,7 @@ export function PRAnalysisOverlay({
           )}
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }
 
@@ -490,7 +497,11 @@ export function CIAnalysisOverlay({
   onClose: () => void;
 }) {
   return (
-    <div className="absolute inset-0 z-50 grid grid-cols-1 items-center gap-3 bg-stone-950/35 p-4 backdrop-blur-sm xl:grid-cols-[280px_minmax(0,1fr)] xl:p-6">
+    <Modal
+      onClose={onClose}
+      ariaLabel={`CI 排查 ${run.name}`}
+      containerClassName="grid grid-cols-1 items-center gap-3 bg-stone-950/35 p-4 backdrop-blur-sm xl:grid-cols-[280px_minmax(0,1fr)] xl:p-6"
+    >
       <AgentTraceAside
         eyebrow="Plan & Execute"
         title="CI 排查过程"
@@ -500,8 +511,6 @@ export function CIAnalysisOverlay({
       />
 
       <div
-        role="dialog"
-        aria-modal="true"
         className="order-1 flex max-h-[86vh] min-h-0 w-full flex-col overflow-hidden rounded-lg border border-line bg-panel shadow-2xl xl:order-2"
       >
         <div className="flex items-start justify-between gap-4 border-b border-line px-5 py-4">
@@ -525,6 +534,7 @@ export function CIAnalysisOverlay({
               onClick={onClose}
               className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-line bg-panel text-faint transition hover:bg-panel"
               title="关闭"
+              aria-label="关闭"
             >
               <X className="h-4 w-4" />
             </button>
@@ -625,7 +635,7 @@ export function CIAnalysisOverlay({
           )}
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }
 

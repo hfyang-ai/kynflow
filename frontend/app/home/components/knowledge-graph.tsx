@@ -98,6 +98,7 @@ export function KnowledgeGraphWorkspace({
               onClick={onRefresh}
               disabled={loading}
               title="刷新图谱"
+              aria-label="刷新图谱"
               className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-line text-faint transition hover:bg-panel disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -107,6 +108,7 @@ export function KnowledgeGraphWorkspace({
               onClick={onRebuild}
               disabled={loading}
               title="重建关系边"
+              aria-label="重建关系边"
               className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-line text-faint transition hover:bg-panel disabled:opacity-50"
             >
               <Database className="h-3.5 w-3.5" />
@@ -255,7 +257,14 @@ export function KnowledgeGraphWorkspace({
                     key={knowledgeGraphNodeKey(node)}
                     role="button"
                     tabIndex={0}
+                    aria-label={`节点：${node.title}`}
                     onClick={() => onSelectNode(knowledgeGraphNodeKey(node))}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        onSelectNode(knowledgeGraphNodeKey(node));
+                      }
+                    }}
                     className="cursor-pointer"
                   >
                     <circle

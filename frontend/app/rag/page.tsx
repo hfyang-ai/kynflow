@@ -16,7 +16,8 @@ import { MarkdownMessage } from "@/components/markdown-message";
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 
-import { apiDelete, apiGet, apiPost, apiUpload } from "@/lib/api";
+import { apiDelete, apiPost, apiUpload } from "@/lib/api";
+import { useApiQuery } from "@/lib/queries";
 import type { Repository } from "@/lib/types";
 
 type KnowledgeItem = {
@@ -117,11 +118,25 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
+const EMPTY_RAG_REPOS: Repository[] = [];
+const EMPTY_KNOWLEDGE: KnowledgeItem[] = [];
+
 export default function RAGPage() {
-  const [repos, setRepos] = useState<Repository[]>([]);
-  const [repoId, setRepoId] = useState("");
-  const [knowledge, setKnowledge] = useState<KnowledgeItem[]>([]);
-  const [status, setStatus] = useState<RAGStatus | null>(null);
+  const reposQuery = useApiQuery<Repository[]>(["rag", "repositories"], "/api/rag/repositories");
+  const repos = reposQuery.data ?? EMPTY_RAG_REPOS;
+  const [repoIdState, setRepoId] = useState("");
+  const repoId = repoIdState || repos[0]?.id || "";
+  const knowledgeQuery = useApiQuery<KnowledgeItem[]>(
+    ["rag", "repo-knowledge", repoId],
+    repoId ? `/api/repos/${repoId}/knowledge` : null,
+  );
+  const statusQuery = useApiQuery<RAGStatus>(
+    ["rag", "status", repoId],
+    repoId ? `/api/rag/${repoId}/status` : null,
+  );
+  const knowledge = knowledgeQuery.data ?? EMPTY_KNOWLEDGE;
+  const status = statusQuery.data ?? null;
+  const loadError = reposQuery.error ?? knowledgeQuery.error ?? statusQuery.error;
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [sources, setSources] = useState<RAGSource[]>([]);
   const [question, setQuestion] = useState("");
@@ -135,14 +150,16 @@ export default function RAGPage() {
   const fileInput = useRef<HTMLInputElement>(null);
   const qaScrollRef = useRef<HTMLDivElement>(null);
 
+  const displayError = error ?? (loadError ? errorMessage(loadError) : null);
+
   useEffect(() => {
-    if (error || notice) {
+    if (displayError || notice) {
       setAlertHidden(false);
       setAlertDismissed(false);
       const timer = setTimeout(() => setAlertDismissed(true), 5000);
       return () => clearTimeout(timer);
     }
-  }, [error, notice]);
+  }, [displayError, notice]);
 
   const currentRepo = useMemo(
     () => repos.find((repo) => repo.id === repoId) ?? null,
@@ -153,40 +170,10 @@ export default function RAGPage() {
     [status],
   );
 
-  async function loadRepos(preferredId?: string) {
-    const items = await apiGet<Repository[]>("/api/rag/repositories");
-    setRepos(items);
-    const nextId =
-      preferredId && items.some((item) => item.id === preferredId)
-        ? preferredId
-        : repoId && items.some((item) => item.id === repoId)
-          ? repoId
-          : (items[0]?.id ?? "");
-    setRepoId(nextId);
+  async function refreshKnowledge() {
+    if (!repoId) return;
+    await Promise.all([knowledgeQuery.refetch(), statusQuery.refetch()]);
   }
-
-  async function loadKnowledge(id: string) {
-    const [nextKnowledge, nextStatus] = await Promise.all([
-      apiGet<KnowledgeItem[]>(`/api/repos/${id}/knowledge`),
-      apiGet<RAGStatus>(`/api/rag/${id}/status`),
-    ]);
-    setKnowledge(nextKnowledge);
-    setStatus(nextStatus);
-  }
-
-  useEffect(() => {
-    loadRepos().catch((loadError) => setError(errorMessage(loadError)));
-  }, []);
-
-  useEffect(() => {
-    if (!repoId) {
-      setKnowledge([]);
-      setStatus(null);
-      return;
-    }
-    setError(null);
-    loadKnowledge(repoId).catch((loadError) => setError(errorMessage(loadError)));
-  }, [repoId]);
 
   useEffect(() => {
     const node = qaScrollRef.current;
@@ -205,7 +192,7 @@ export default function RAGPage() {
       await apiUpload(`/api/rag/repositories/${repoId}/documents`, body);
       setNotice("文件已提交，正在解析、分段并建立索引");
       await new Promise((resolve) => window.setTimeout(resolve, 900));
-      await loadKnowledge(repoId);
+      await refreshKnowledge();
     } catch (uploadError) {
       setError(errorMessage(uploadError));
     } finally {
@@ -220,7 +207,7 @@ export default function RAGPage() {
     setError(null);
     try {
       await apiDelete(`/api/rag/repositories/${repoId}/documents/${item.id}`);
-      await loadKnowledge(repoId);
+      await refreshKnowledge();
       setNotice("资料已从索引中删除");
     } catch (deleteError) {
       setError(errorMessage(deleteError));
@@ -235,7 +222,7 @@ export default function RAGPage() {
     setError(null);
     try {
       const result = await apiPost<{ indexed_documents: number }>(`/api/rag/${repoId}/reindex`, {});
-      await loadKnowledge(repoId);
+      await refreshKnowledge();
       setNotice(`已重建 ${result.indexed_documents} 个文档向量`);
     } catch (reindexError) {
       setError(errorMessage(reindexError));
@@ -320,6 +307,7 @@ export default function RAGPage() {
             value={repoId}
             onChange={(event) => {
               setRepoId(event.target.value);
+              setError(null);
               setTurns([]);
               setSources([]);
             }}
@@ -343,7 +331,7 @@ export default function RAGPage() {
           ) : null}
           <button
             type="button"
-            onClick={() => repoId && loadKnowledge(repoId)}
+            onClick={() => void refreshKnowledge()}
             className="flex h-9 w-9 items-center justify-center rounded-md border border-line bg-panel text-muted hover:bg-stone-100"
             title="刷新"
             aria-label="刷新"
@@ -378,12 +366,12 @@ export default function RAGPage() {
 
       {!alertHidden && (
         <div
-          className={`flex items-center justify-between border-b px-4 py-2 text-sm transition-opacity duration-300 ${alertDismissed ? "opacity-0" : "opacity-100"} ${error ? "border-red-200 bg-red-50 text-red-600" : "border-emerald-200 bg-emerald-50 text-emerald-600"}`}
+          className={`flex items-center justify-between border-b px-4 py-2 text-sm transition-opacity duration-300 ${alertDismissed ? "opacity-0" : "opacity-100"} ${displayError ? "border-red-200 bg-red-50 text-red-600" : "border-emerald-200 bg-emerald-50 text-emerald-600"}`}
           onTransitionEnd={() => {
             if (alertDismissed) setAlertHidden(true);
           }}
         >
-          <span>{error ?? notice}</span>
+          <span>{displayError ?? notice}</span>
           <button
             type="button"
             onClick={() => setAlertDismissed(true)}
@@ -579,6 +567,7 @@ export default function RAGPage() {
               <button
                 type="button"
                 title="只检索证据"
+                aria-label="只检索证据"
                 onClick={searchOnly}
                 disabled={!repoId || !question.trim() || Boolean(busy)}
                 className="flex h-9 w-9 items-center justify-center rounded-md border border-line bg-panel text-muted hover:bg-stone-100 disabled:opacity-40"
